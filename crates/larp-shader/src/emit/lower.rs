@@ -597,6 +597,12 @@ struct Lower<'a> {
     /// Shared-memory fences emitted before LDS accesses of an unsplit compute wave
     /// ([`lds_wave_fence_on`]).
     lds_fences: u32,
+    /// With the LDS wave fence ([`lds_wave_fence_on`]): the LDS reads with no LDS write since the
+    /// last fenced access or `s_barrier` on any way to them ([`lds_left_out`] over every block),
+    /// which need no fence: reads among themselves keep no order between lanes. Only a fence
+    /// before a write, and before a read a write may precede, keeps the console wave's lockstep
+    /// order; the reads of a tiled loop (`CS_MatMul*`) then run without one each.
+    fence_left: HashSet<(usize, usize)>,
     /// Total threads in the compute threadgroup (`x * y * z`), or 0 for non-compute stages.
     cs_group_size: u32,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
@@ -2332,6 +2338,8 @@ pub const INTEL_COMMITTED_GUARD: u8 = 1;
 pub const INTEL_TABLE_ATOMICS: u8 = 2;
 /// See [`lds_wave_fence_on`].
 pub const INTEL_LDS_WAVE_FENCE: u8 = 4;
+/// See [`lds_fence_reads_left`] (only with [`INTEL_LDS_WAVE_FENCE`]).
+pub const INTEL_LDS_FENCE_READS_LEFT: u8 = 8;
 
 /// What is asked of an Intel form by its variable: `1` on whatever the host, `0` off, unset
 /// by the host (an Intel card, not under Wine).
@@ -2365,6 +2373,24 @@ pub fn lds_wave_fence_on() -> bool {
     intel_forms() & INTEL_LDS_WAVE_FENCE != 0
 }
 
+/// `LARP_LDS_FENCE_READS=0|1` (default 1): with the LDS wave fence on, reads with no LDS write
+/// since the last fenced access or `s_barrier` go without a fence (`Lower::fence_left`). 0 fences
+/// every access, as v1.3.1-arc-rc.1 does. Part of the translation's key ([`intel_forms`]).
+pub fn lds_fence_reads_left() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FENCE_READS_LEFT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("LARP_LDS_FENCE_READS").ok().as_deref().map(str::trim), Some("0")))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`lds_fence_reads_left`] as given.
+    pub(crate) static TEST_FENCE_READS_LEFT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: [`intel_forms`] as given, whatever the host and the
@@ -2396,6 +2422,10 @@ pub fn intel_forms() -> u8 {
         if intel_form_for(*asked, intel, wine) {
             forms |= bit;
         }
+    }
+    // reads left without a fence ([`lds_fence_reads_left`]): another translation, another key
+    if forms & INTEL_LDS_WAVE_FENCE != 0 && lds_fence_reads_left() {
+        forms |= INTEL_LDS_FENCE_READS_LEFT;
     }
     forms
 }
@@ -3371,6 +3401,15 @@ impl<'a> Lower<'a> {
             lds_left,
             lds_counts: [0; 2],
             lds_fences: 0,
+            fence_left: if !split_lds
+                && x.native.stage == HwStage::Cs
+                && lds_wave_fence_on()
+                && lds_fence_reads_left()
+            {
+                lds_left_out(p, x.st, &vec![true; p.blocks.len()], None).reads
+            } else {
+                HashSet::new()
+            },
             cs_group_size: match &x.native.io {
                 StageIo::Cs(cs) => cs.threads[0]
                     .saturating_mul(cs.threads[1])
@@ -7984,7 +8023,8 @@ impl<'a> Lower<'a> {
             && matches!(inst.fields, Fields::Ds { .. })
             && !(name.starts_with("ds_swizzle") || name.contains("permute"))
             && lds_wave_fence_on()
-            && !super::by_hash::current_no_lds_fence();
+            && !super::by_hash::current_no_lds_fence()
+            && !self.fence_left.contains(&(b, i));
         if live.is_none() || lds_barrier || lds_wave_fence {
             self.close_span();
         }
@@ -17157,5 +17197,64 @@ mod lds_fence_tests {
         assert_eq!(fenced.cs_group_size, 32, "4x8 threadgroup reports 32 threads");
         assert_eq!(run(false, false).lds_fences, 0, "no fence with the switch off");
         assert_eq!(run(true, true).lds_fences, 0, "no fence when Rule::NoLdsFence suppresses it");
+    }
+    /// A write, then two reads with no write between them: the second read keeps the first's
+    /// order to the write and needs no fence of its own ([`super::lds_fence_reads_left`]); with
+    /// `LARP_LDS_FENCE_READS=0` every access is fenced, as before.
+    #[test]
+    fn reads_with_no_write_since_the_last_fence_go_without_one() {
+        let words = [
+            0x7E02_0280,             // v_mov_b32 v1, 0
+            0x36 << 26 | 0x0D << 18, // ds_write_b32 v1, v1
+            1 << 8 | 1,
+            0x36 << 26 | 0x36 << 18, // ds_read_b32 v2, v1
+            2 << 24 | 1,
+            0x36 << 26 | 0x36 << 18, // ds_read_b32 v3, v1
+            3 << 24 | 1,
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo { rsrc2: 1 << 15 | 2 << 1, threads: [4, 8, 1] }),
+            code,
+        };
+        let p = ir::build(&native.code, false, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let run = |left: bool| {
+            let wave = TEST_HOST_WAVE32.replace(Some(true));
+            let fence = TEST_INTEL_FORMS.replace(Some(INTEL_LDS_WAVE_FENCE));
+            let reads = super::TEST_FENCE_READS_LEFT.replace(Some(left));
+            let lowered = lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 0,
+            });
+            super::TEST_FENCE_READS_LEFT.set(reads);
+            TEST_INTEL_FORMS.set(fence);
+            TEST_HOST_WAVE32.set(wave);
+            lowered.expect("a 32-lane LDS program lowers").lds_fences
+        };
+        assert_eq!(run(true), 2, "the write and the read after it");
+        assert_eq!(run(false), 3, "every access");
     }
 }
