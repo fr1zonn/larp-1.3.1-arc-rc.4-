@@ -62,25 +62,25 @@ type Message = unsafe extern "C" fn(kind: u32, text: *const u16);
 /// them).
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct DispatchUpscale {
-    header: Header,
-    command_list: *mut c_void,
+pub(crate) struct DispatchUpscale {
+    pub(crate) header: Header,
+    pub(crate) command_list: *mut c_void,
     /// Colour, depth, motion vectors, exposure, reactive, transparency and
     /// composition, output.
-    resources: [ffx::Resource; 7],
-    jitter: [f32; 2],
-    vectors_scale: [f32; 2],
-    render: [u32; 2],
-    upscale: [u32; 2],
-    sharpen: u8,
-    sharpness: f32,
-    frame_ms: f32,
-    pre_exposure: f32,
-    reset: u8,
-    planes: [f32; 2],
-    fov: f32,
-    meters: f32,
-    flags: u32,
+    pub(crate) resources: [ffx::Resource; 7],
+    pub(crate) jitter: [f32; 2],
+    pub(crate) vectors_scale: [f32; 2],
+    pub(crate) render: [u32; 2],
+    pub(crate) upscale: [u32; 2],
+    pub(crate) sharpen: u8,
+    pub(crate) sharpness: f32,
+    pub(crate) frame_ms: f32,
+    pub(crate) pre_exposure: f32,
+    pub(crate) reset: u8,
+    pub(crate) planes: [f32; 2],
+    pub(crate) fov: f32,
+    pub(crate) meters: f32,
+    pub(crate) flags: u32,
 }
 
 const _: () = {
@@ -374,7 +374,7 @@ pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
 
 /// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
 /// barriers give them (`ffxGetDX12StateFromResourceState`).
-fn legacy_state(state: u32) -> u32 {
+pub(crate) fn legacy_state(state: u32) -> u32 {
     const MAP: [(u32, u32); 9] = [
         (ffx::STATE_UNORDERED_ACCESS, 0x8),
         (ffx::STATE_COMPUTE_READ, 0x40),
