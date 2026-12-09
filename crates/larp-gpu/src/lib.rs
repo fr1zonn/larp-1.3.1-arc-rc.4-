@@ -112,6 +112,8 @@ pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod rt;
+#[cfg(test)]
+mod rt_wave_test;
 mod sampler;
 mod sessionwatch;
 pub mod shader_cache;

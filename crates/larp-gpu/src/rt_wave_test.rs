@@ -439,7 +439,6 @@ void main(uint3 id : SV_DispatchThreadID) {
 fn f16_narrowing_matches_the_card() {
     let (device, queue) = device_and_queue();
     let (mut other, mut nan) = (0u64, 0u64);
-    let mut shown = 0;
     for chunk in 0..16u32 {
         let chunk_define = format!("CHUNK={chunk}u");
         let native = std::env::var_os("F16_NATIVE").is_some();
@@ -451,11 +450,104 @@ fn f16_narrowing_matches_the_card() {
         for k in 0..(words[0].min(1300) as usize) {
             if k < 6 {
                 println!("chunk {chunk}: {:#010x} card {:#06x} reference {:#06x}", words[2 + k * 3], words[3 + k * 3], words[4 + k * 3]);
-                shown += 1;
             }
         }
         println!("chunk {chunk}: {} mismatches outside NaN, {} NaN mismatches", words[0], words[1]);
     }
     println!("all f32: {other} mismatches outside NaN, {nan} NaN mismatches");
     assert_eq!(other, 0, "the card's f32tof16 differs from the translation's narrowing outside NaN");
+}
+
+/// A raw view of 20 bytes (5 dwords, 1..5) read 4 dwords at a time at every dword
+/// offset 0..8: whether the card bounds each component (the console's
+/// `buffer_load_dwordx4` and `s_buffer_load_dwordx4` check each dword) or the whole
+/// access. `outb[4 * k + i]`: component `i` of the load at byte `4 * k`.
+const RAW_OOB_SOURCE: &str = r#"
+#define RS "DescriptorTable(SRV(t0)), UAV(u0)"
+ByteAddressBuffer src : register(t0);
+RWStructuredBuffer<uint> outb : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    for (uint k = 0; k < 9; k++) {
+        uint4 v = src.Load4(4 * k);
+        outb[4 * k + 0] = v.x; outb[4 * k + 1] = v.y; outb[4 * k + 2] = v.z; outb[4 * k + 3] = v.w;
+    }
+}
+"#;
+
+#[test]
+#[ignore = "runs on the host card"]
+fn raw_vector_loads_bound_each_component() {
+    let (device, queue) = device_and_queue();
+    let code = compile_source(RAW_OOB_SOURCE, &[]);
+    // SAFETY: plain D3D12 object creation, recording and execution, with a fence wait.
+    let words = unsafe {
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code).unwrap();
+        let pso: ID3D12PipelineState = device
+            .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            })
+            .unwrap();
+        let src = buffer(&device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false);
+        let mut p = std::ptr::null_mut();
+        src.Map(0, None, Some(&mut p)).unwrap();
+        let fill: Vec<u32> = (1..=64).collect();
+        std::ptr::copy_nonoverlapping(fill.as_ptr(), p.cast::<u32>(), 64);
+        src.Unmap(0, None);
+        let heap: ID3D12DescriptorHeap = device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+            .unwrap();
+        let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 5, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+            },
+        };
+        device.CreateShaderResourceView(&src, Some(&view), heap.GetCPUDescriptorHandleForHeapStart());
+        let out = buffer(&device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, true);
+        let back = buffer(&device, 256, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false);
+        let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let list: ID3D12GraphicsCommandList =
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+        list.SetDescriptorHeaps(&[Some(heap.clone())]);
+        list.SetComputeRootSignature(&root);
+        list.SetPipelineState(&pso);
+        list.SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
+        list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+        list.Dispatch(1, 1, 1);
+        list.CopyResource(&back, &out);
+        list.Close().unwrap();
+        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        queue.Signal(&fence, 1).unwrap();
+        let event = CreateEventW(None, false, false, None).unwrap();
+        fence.SetEventOnCompletion(1, event).unwrap();
+        WaitForSingleObject(event, 30_000);
+        let _ = CloseHandle(event);
+        let mut p = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut p)).unwrap();
+        let words = std::slice::from_raw_parts(p.cast::<u32>(), 36).to_vec();
+        back.Unmap(0, None);
+        words
+    };
+    for k in 0..9 {
+        println!("Load4 at byte {:2}: {:?}", 4 * k, &words[4 * k..4 * k + 4]);
+    }
+    for k in 0..9usize {
+        for i in 0..4usize {
+            let dword = k + i;
+            let want = if dword < 5 { dword as u32 + 1 } else { 0 };
+            assert_eq!(words[4 * k + i], want, "load at byte {}, component {i}", 4 * k);
+        }
+    }
 }

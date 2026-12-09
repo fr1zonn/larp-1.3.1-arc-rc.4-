@@ -2342,6 +2342,8 @@ pub const INTEL_LDS_WAVE_FENCE: u8 = 4;
 pub const INTEL_LDS_FENCE_READS_LEFT: u8 = 8;
 /// See [`native_half_narrow`].
 pub const INTEL_NATIVE_HALF: u8 = 16;
+/// See [`raw_vector_loads`].
+pub const INTEL_RAW_VECTOR_LOADS: u8 = 32;
 
 /// What is asked of an Intel form by its variable: `1` on whatever the host, `0` off, unset
 /// by the host (an Intel card, not under Wine).
@@ -2385,6 +2387,14 @@ pub fn native_half_narrow() -> bool {
     intel_forms() & INTEL_NATIVE_HALF != 0
 }
 
+/// `LARP_RAW_VECTOR_LOADS` ([`INTEL_RAW_VECTOR_LOADS`]): a scalar load of several dwords
+/// from a raw view at a constant offset is one load of up to four components per four
+/// dwords instead of a load per dword (`Lower::raw_dwords`); the same bytes, on a card
+/// that bounds each component of a raw load alone.
+pub fn raw_vector_loads() -> bool {
+    intel_forms() & INTEL_RAW_VECTOR_LOADS != 0
+}
+
 /// `LARP_LDS_FENCE_READS=0|1` (default 1): with the LDS wave fence on, reads with no LDS write
 /// since the last fenced access or `s_barrier` go without a fence (`Lower::fence_left`). 0 fences
 /// every access, as v1.3.1-arc-rc.1 does. Part of the translation's key ([`intel_forms`]).
@@ -2420,18 +2430,19 @@ pub fn intel_forms() -> u8 {
     if let Some(forms) = TEST_INTEL_FORMS.get() {
         return forms;
     }
-    static ASKED: std::sync::OnceLock<[Option<bool>; 4]> = std::sync::OnceLock::new();
+    static ASKED: std::sync::OnceLock<[Option<bool>; 5]> = std::sync::OnceLock::new();
     let asked = ASKED.get_or_init(|| {
         [
             intel_form_asked("LARP_COMMITTED_GUARD"),
             intel_form_asked("LARP_TABLE_ATOMICS"),
             intel_form_asked("LARP_LDS_WAVE_FENCE"),
             intel_form_asked("LARP_NATIVE_HALF"),
+            intel_form_asked("LARP_RAW_VECTOR_LOADS"),
         ]
     });
     let (intel, wine) = (host_is_intel(), super::on_wine());
     let mut forms = 0;
-    for (bit, asked) in [INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE, INTEL_NATIVE_HALF].into_iter().zip(asked) {
+    for (bit, asked) in [INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE, INTEL_NATIVE_HALF, INTEL_RAW_VECTOR_LOADS].into_iter().zip(asked) {
         if intel_form_for(*asked, intel, wine) {
             forms |= bit;
         }
@@ -8956,26 +8967,7 @@ impl<'a> Lower<'a> {
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
             let mut raw = Vec::new();
-            for k in 0..count {
-                let b = self.cur;
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    b,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
+            for x in self.raw_dwords(h, addr, shift, count) {
                 raw.push((x, zero));
             }
             let raw = self.end_guarded(at, &raw);
@@ -9000,25 +8992,7 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            for k in 0..count {
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
+            for (k, x) in self.raw_dwords(h, addr, shift, count).into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -10588,6 +10562,54 @@ impl<'a> Lower<'a> {
         );
         let f = self.s.m.extract(c, r, 0);
         self.as_int(f)
+    }
+
+    /// `count` dwords of a raw view from byte `addr` (its view beginning `shift` bytes early,
+    /// [`Self::shifted`]), as `s_buffer_load_dword*` reads them: each dword bounded alone.
+    ///
+    /// With [`raw_vector_loads`], four dwords at a time are one `rawBufferLoad` of four
+    /// components at the first dword's address: the card bounds each component of a raw load
+    /// alone, as the console bounds each dword (an Arc B580: `larp-gpu`
+    /// `rt_wave_test::raw_vector_loads_bound_each_component`), so each component reads what
+    /// the dword's own load reads, past the view's end included. The one difference: a first
+    /// offset within 12 bytes (and the view's shift) below 2^32, a record before the first
+    /// (`(x - 1) * stride`), where the console reads zeros: there every component reads zero,
+    /// where loads per dword wrap the later dwords to the view's first bytes.
+    fn raw_dwords(&mut self, h: V, addr: V, shift: Option<V>, count: u32) -> Vec<V> {
+        let c = self.cur;
+        let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let mut out = Vec::with_capacity(count as usize);
+        if count > 1 && raw_vector_loads() {
+            for first in (0..count).step_by(4) {
+                let n = (count - first).min(4);
+                let off = self.s.m.i32(4 * first);
+                let a = self.s.m.bin(c, Bin::Add, addr, off);
+                let a = match shift {
+                    Some(shift) => self.shifted(a, shift),
+                    None => a,
+                };
+                let mask = self.s.m.i8((1u8 << n) - 1);
+                let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, a, u, mask, al]);
+                for i in 0..n {
+                    let x = self.s.m.extract(c, r, i);
+                    out.push(self.as_int(x));
+                }
+            }
+            return out;
+        }
+        for k in 0..count {
+            let off = self.s.m.i32(4 * k);
+            let a = self.s.m.bin(c, Bin::Add, addr, off);
+            let a = match shift {
+                Some(shift) => self.shifted(a, shift),
+                None => a,
+            };
+            let mask = self.s.m.i8(1);
+            let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, a, u, mask, al]);
+            let x = self.s.m.extract(c, r, 0);
+            out.push(self.as_int(x));
+        }
+        out
     }
 
     /// The byte offset `off` through a raw view that begins `shift` bytes
