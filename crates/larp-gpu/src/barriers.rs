@@ -246,14 +246,68 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     };
     // The enhanced-barrier spec requires NONE to pair with NO_ACCESS and
     // ALL to stand alone. Widen malformed title scopes conservatively.
-    let sync = if sync & SYNC_ALL != 0 {
-        SYNC_ALL
-    } else if sync == SYNC_NONE && access != ACCESS_NO_ACCESS {
+    let sync = if sync & SYNC_ALL != 0 || (sync == SYNC_NONE && access != ACCESS_NO_ACCESS) {
         SYNC_ALL
     } else {
         sync
     };
     (layout, access, sync)
+}
+
+/// The after-side of a title texture entry on the host.
+///
+/// In D3D12 Enhanced Barriers, `SyncAfter = SYNC_NONE` promises that the
+/// subresource will not be accessed again in the same `ExecuteCommandLists`
+/// scope (Debug Layer ID 1417). Because the layer batches title lists into
+/// a single `ExecuteCommandLists` (and may emit depth-twin copies in the
+/// same list), widen a non-`UNDEFINED` destination layout with `SYNC_NONE`
+/// to `(ACCESS_COMMON, SYNC_ALL)`. `LAYOUT_UNDEFINED` keeps
+/// `(ACCESS_NO_ACCESS, SYNC_NONE)` as required by the spec.
+fn after_side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
+    let (layout, access, sync) = side(layout, access, sync, depth_unordered);
+    if layout != LAYOUT_UNDEFINED && sync == SYNC_NONE {
+        (layout, ACCESS_COMMON, SYNC_ALL)
+    } else {
+        (layout, access, sync)
+    }
+}
+
+/// Whether a list whose title barriers name `named` (host copy, SyncBefore
+/// NONE, SyncAfter NONE; [`crate::host::HostList::scoped`]) must start a new
+/// `ExecuteCommandLists` call, given what the open call has named so far
+/// (`scope`: copy, left with SyncAfter NONE). The specification, which the
+/// Debug Layer enforces as ID 1417, forbids naming a texture again in the
+/// scope after a barrier left it with SyncAfter NONE (a discard), and a
+/// barrier with SyncBefore NONE (one taking a texture from UNDEFINED) on a
+/// texture the scope named before. Both sides are the title's own and must
+/// stay NONE (`NO_ACCESS` is refused with any other sync scope), so the
+/// scope ends between the lists instead. `scope` is left as the call that
+/// holds the list names it.
+pub(crate) fn scope_cut(scope: &mut std::collections::HashMap<usize, bool>, named: &[(usize, bool, bool)]) -> bool {
+    let cut = named.iter().any(|(t, before_none, _)| scope.get(t).is_some_and(|after_none| *after_none || *before_none));
+    if cut {
+        scope.clear();
+    }
+    for &(t, _, after_none) in named {
+        *scope.entry(t).or_insert(false) |= after_none;
+    }
+    cut
+}
+
+/// The global barrier a depth texture's twin is given for one title entry.
+///
+/// [`Read::take`] drops a global barrier whose after-side is `SYNC_NONE`, so
+/// the twin must not be handed the raw title pair when the host texture's
+/// entry was widened: a non-`UNDEFINED` destination the title leaves with
+/// `SyncAfter = NONE` becomes `(ACCESS_COMMON, SYNC_ALL)` in [`after_side`],
+/// and the twin has to say the same or its unordered accesses stay unordered.
+/// Other entries keep the title's pair unchanged.
+fn twin_global(r: &TextureRecord, after: (u32, u32, u32)) -> Global {
+    if r.sync[1] == SYNC_NONE {
+        Global { sync: [r.sync[0], after.2], access: [r.access[0], after.1] }
+    } else {
+        Global { sync: r.sync, access: r.access }
+    }
 }
 
 /// The layout a title texture's host texture is made in for the layout the
@@ -762,7 +816,8 @@ impl Read {
             return;
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
-        let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        let before = side(r.layout[0], r.access[0], r.sync[0], depth_unordered);
+        let after = after_side(r.layout[1], r.access[1], r.sync[1], depth_unordered);
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,
             None => {
@@ -774,8 +829,10 @@ impl Read {
             // The shaders' unordered access is the twin's, a texture the
             // entry does not name: its sync and access also as a global
             // barrier, which orders the twin's writes and reads as the
-            // entry orders the depth texture's.
-            self.take(Global { sync: r.sync, access: r.access });
+            // entry orders the depth texture's. The after-side is the
+            // widened one (`twin_global`), so a `SyncAfter = NONE` entry
+            // does not lose the twin's ordering.
+            self.take(twin_global(r, after));
             let [from, to] = r.layout;
             if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
                 self.twins.push((true, at, twin, r.sub));
@@ -1159,6 +1216,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         stated(list, read);
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+            list.scoped(&read.copies[at], texture.sync[0] == SYNC_NONE, texture.sync[1] == SYNC_NONE);
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
@@ -1812,5 +1870,114 @@ mod tests {
             false,
         );
         assert_eq!(sync, SYNC_ALL);
+    }
+
+    #[test]
+    fn after_side_widens_sync_none_for_non_undefined_layouts() {
+        let cases = [
+            (LAYOUT_DEPTH_STENCIL_WRITE, false, LAYOUT_DEPTH_STENCIL_WRITE),
+            (LAYOUT_DEPTH_STENCIL_READ, false, LAYOUT_DEPTH_STENCIL_READ),
+            (LAYOUT_COMMON, false, LAYOUT_COMMON),
+            (LAYOUT_SHADER_RESOURCE, false, LAYOUT_GENERIC_READ),
+            (LAYOUT_UNORDERED_ACCESS, true, LAYOUT_COMMON),
+            (LAYOUT_RENDER_TARGET, false, LAYOUT_RENDER_TARGET),
+        ];
+        for (layout, depth_unordered, expected_layout) in cases {
+            assert_eq!(
+                after_side(layout, ACCESS_NO_ACCESS, SYNC_NONE, depth_unordered),
+                (expected_layout, ACCESS_COMMON, SYNC_ALL),
+                "non-UNDEFINED after-side must widen SYNC_NONE to avoid ID 1417",
+            );
+        }
+
+        assert_eq!(
+            after_side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false),
+            (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE),
+        );
+
+        assert_eq!(
+            after_side(
+                LAYOUT_DEPTH_STENCIL_WRITE,
+                ACCESS_DEPTH_STENCIL_WRITE,
+                SYNC_DEPTH_STENCIL,
+                false,
+            ),
+            (LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE, SYNC_DEPTH_STENCIL),
+        );
+
+        // `side`'s own widening keeps the title's access; `after_side` must
+        // leave that path alone.
+        assert_eq!(
+            after_side(LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS, SYNC_NONE, false),
+            (LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS, SYNC_ALL),
+        );
+    }
+
+    #[test]
+    fn depth_twin_global_barrier_keeps_widened_after_side() {
+        // A depth texture entering a non-UNDEFINED layout with SyncAfter=NONE:
+        // the host texture's after-side is widened, so the twin's global
+        // barrier must carry the widened after-side too.
+        let r = TextureRecord {
+            sync: [SYNC_DEPTH_STENCIL, SYNC_NONE],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_NO_ACCESS],
+            layout: [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_DEPTH_STENCIL_WRITE],
+            resource: 1,
+            sub: WHOLE,
+            flags: 0,
+            _pad: 0,
+        };
+        let after = after_side(r.layout[1], r.access[1], r.sync[1], false);
+        let mut read = Read::default();
+        read.take(twin_global(&r, after));
+        assert_eq!(read.dropped, [0, 0], "the twin must keep its global ordering");
+        assert_eq!(read.kept.len(), 1);
+
+        // An UNDEFINED destination keeps the spec discard: still dropped.
+        let u = TextureRecord {
+            sync: [SYNC_DEPTH_STENCIL, SYNC_NONE],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_NO_ACCESS],
+            layout: [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_UNDEFINED],
+            resource: 1,
+            sub: WHOLE,
+            flags: 0,
+            _pad: 0,
+        };
+        let mut read_u = Read::default();
+        read_u.take(twin_global(&u, after_side(u.layout[1], u.access[1], u.sync[1], false)));
+        assert_eq!(read_u.dropped, [0, 1]);
+        assert!(read_u.kept.is_empty());
+    }
+
+    #[test]
+    fn scope_ends_between_a_discard_and_the_next_use_of_the_texture() {
+        use std::collections::HashMap;
+        let mut scope = HashMap::new();
+        // A list that takes texture 1 out of UNDEFINED and leaves it
+        // UNDEFINED again (before and after SyncNONE) opens the scope.
+        assert!(!scope_cut(&mut scope, &[(1, true, true)]));
+        // Another texture shares the scope.
+        assert!(!scope_cut(&mut scope, &[(2, false, false)]));
+        // Texture 1 again: left with SyncAfter NONE, so a new scope.
+        assert!(scope_cut(&mut scope, &[(1, true, true)]));
+        // The new scope holds only that list's textures.
+        assert_eq!(scope.len(), 1);
+        assert!(!scope_cut(&mut scope, &[(3, true, false)]));
+    }
+
+    #[test]
+    fn scope_ends_before_sync_before_none_on_a_named_texture() {
+        use std::collections::HashMap;
+        let mut scope = HashMap::new();
+        assert!(!scope_cut(&mut scope, &[(1, false, false)]));
+        // A barrier from UNDEFINED (SyncBefore NONE) on a texture the scope
+        // already named.
+        assert!(scope_cut(&mut scope, &[(1, true, false)]));
+        // Plain uses of a named texture never end the scope.
+        assert!(!scope_cut(&mut scope, &[(1, false, false)]));
+        assert!(!scope_cut(&mut scope, &[(1, false, false), (2, false, false)]));
+        // But a use after a SyncAfter NONE does.
+        assert!(!scope_cut(&mut scope, &[(2, false, true)]));
+        assert!(scope_cut(&mut scope, &[(2, false, false)]));
     }
 }
