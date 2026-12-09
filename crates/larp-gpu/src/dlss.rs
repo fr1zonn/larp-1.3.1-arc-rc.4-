@@ -159,6 +159,8 @@ fn upscaler_of(taken: u64) -> u32 {
 /// not ready leaves the title's own ([`status`] says why).
 fn asked_upscaler() -> u32 {
     match ASKED_UPSCALER.load(Relaxed) {
+        // Intel: XeSS (its Quality preset by default) first.
+        DEFAULT if crate::host::is_intel() && ready(XESS) => XESS,
         DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
         u if ready(u) => u,
         _ => OWN,
