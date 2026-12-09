@@ -2340,6 +2340,8 @@ pub const INTEL_TABLE_ATOMICS: u8 = 2;
 pub const INTEL_LDS_WAVE_FENCE: u8 = 4;
 /// See [`lds_fence_reads_left`] (only with [`INTEL_LDS_WAVE_FENCE`]).
 pub const INTEL_LDS_FENCE_READS_LEFT: u8 = 8;
+/// See [`native_half_narrow`].
+pub const INTEL_NATIVE_HALF: u8 = 16;
 
 /// What is asked of an Intel form by its variable: `1` on whatever the host, `0` off, unset
 /// by the host (an Intel card, not under Wine).
@@ -2371,6 +2373,16 @@ fn intel_form_for(asked: Option<bool>, intel: bool, wine: bool) -> bool {
 /// here it is one of [`intel_forms`]: an Intel card under Windows, or as the variable asks.
 pub fn lds_wave_fence_on() -> bool {
     intel_forms() & INTEL_LDS_WAVE_FENCE != 0
+}
+
+/// `LARP_NATIVE_HALF` ([`INTEL_NATIVE_HALF`]): an f32 narrowed to an f16 to nearest even
+/// (`Lower::f16_bits`, every 16-bit float result: `v_add_f16`, `v_pk_fma_f16`...) is a native
+/// `fptrunc float to half` instead of ~45 integer operations on its bits. On an Arc B580
+/// (driver 32.0.101.9175) the two agree on all 2^32 f32 bit patterns, NaNs included
+/// (`larp-gpu` `rt_wave_test::f16_narrowing_matches_the_card`); the card's `f32tof16`
+/// does not (it rounds toward zero and clamps). Rounding toward zero stays on the bits.
+pub fn native_half_narrow() -> bool {
+    intel_forms() & INTEL_NATIVE_HALF != 0
 }
 
 /// `LARP_LDS_FENCE_READS=0|1` (default 1): with the LDS wave fence on, reads with no LDS write
@@ -2408,17 +2420,18 @@ pub fn intel_forms() -> u8 {
     if let Some(forms) = TEST_INTEL_FORMS.get() {
         return forms;
     }
-    static ASKED: std::sync::OnceLock<[Option<bool>; 3]> = std::sync::OnceLock::new();
+    static ASKED: std::sync::OnceLock<[Option<bool>; 4]> = std::sync::OnceLock::new();
     let asked = ASKED.get_or_init(|| {
         [
             intel_form_asked("LARP_COMMITTED_GUARD"),
             intel_form_asked("LARP_TABLE_ATOMICS"),
             intel_form_asked("LARP_LDS_WAVE_FENCE"),
+            intel_form_asked("LARP_NATIVE_HALF"),
         ]
     });
     let (intel, wine) = (host_is_intel(), super::on_wine());
     let mut forms = 0;
-    for (bit, asked) in [INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE].into_iter().zip(asked) {
+    for (bit, asked) in [INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE, INTEL_NATIVE_HALF].into_iter().zip(asked) {
         if intel_form_for(*asked, intel, wine) {
             forms |= bit;
         }
@@ -5647,6 +5660,14 @@ impl<'a> Lower<'a> {
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
+        if !rtz && native_half_narrow() {
+            // The same bits by the host's IEEE conversion ([`native_half_narrow`]).
+            let f = self.as_float(f);
+            let (half, i16t, i32t) = (self.s.m.half(), self.s.m.int(16), self.s.t.i32);
+            let h = self.s.m.cast(c, Cast::FpTrunc, f, half);
+            let h = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+            return self.s.m.cast(c, Cast::ZExt, h, i32t);
+        }
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));

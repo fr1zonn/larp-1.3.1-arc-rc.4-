@@ -240,6 +240,9 @@ pub(crate) mod flags {
     pub const ROVS: u64 = 1 << 18;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
+    /// LowPrecisionPresent with UseNativeLowPrecision: native 16-bit types (`half`), as DXC
+    /// sets them with `-enable-16bit-types` (`SFI0` Native16BitOps).
+    pub const NATIVE_LOW_PRECISION: u64 = (1 << 5) | (1 << 23);
 }
 
 pub(crate) struct Types {
@@ -1102,6 +1105,9 @@ impl Shader {
         if self.pixel && self.outputs.iter().any(|o| o.kind == 20) {
             self.flags |= flags::STENCIL_REF;
         }
+        if self.m.native16() {
+            self.flags |= flags::NATIVE_LOW_PRECISION;
+        }
         // Entry properties: shader flags (tag 0), geometry state (1),
         // thread-group size (4), wave size (11).
         let mut props = Vec::new();
@@ -1201,6 +1207,9 @@ impl Shader {
         let mut features = 0u64;
         if self.flags & flags::DOUBLES != 0 {
             features |= 0x1;
+        }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::STENCIL_REF != 0 {
             features |= 0x200;

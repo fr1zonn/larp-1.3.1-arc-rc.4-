@@ -124,8 +124,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    INTEL_COMMITTED_GUARD, INTEL_LDS_WAVE_FENCE, INTEL_TABLE_ATOMICS, bvh_fences_enabled, coherent_views_enabled,
-    heap_first_lane_enabled, host_float_bits, host_nvidia, host_uses_wave32, intel_forms, lds_wave_fence_on,
+    INTEL_COMMITTED_GUARD, INTEL_LDS_WAVE_FENCE, INTEL_NATIVE_HALF, INTEL_TABLE_ATOMICS, bvh_fences_enabled, coherent_views_enabled,
+    heap_first_lane_enabled, host_float_bits, host_nvidia, host_uses_wave32, intel_forms, lds_wave_fence_on, native_half_narrow,
     set_host_amd, set_host_intel, set_host_max_wave, set_host_nvidia, table_atomics,
 };
 pub use rect::rect_list_gs;

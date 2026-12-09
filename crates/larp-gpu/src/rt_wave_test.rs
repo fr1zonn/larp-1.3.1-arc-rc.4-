@@ -1,0 +1,461 @@
+//! Hardware probe, run by hand: does the host card finish an inline ray query
+//! (`RayQuery::Proceed` loop over an empty top level) in a compute program at each
+//! wave size? On the Intel Arc B580, every translated program that traces rays
+//! hangs the card where the title enters its world, even against an empty top
+//! level (`LARP_RT_EMPTY=1`) and with the hand-written replacements off; all of
+//! them are forced to `[WaveSize(32)]`, while Intel's ray tracing runs natively
+//! in SIMD16.
+//!
+//! `cargo test --release -p larp-gpu rayquery_wave_sizes -- --ignored --nocapture`
+//! (needs `dxc.exe`: `DXC`, else the Windows Kits 10.0.26100.0). A wave size that
+//! hangs the card ends in a device removal (TDR) after the system's `TdrDelay`.
+
+use std::path::PathBuf;
+
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::core::Interface;
+
+/// The shape of the title's ray-traced programs (`CS_Primary_GatherVBuffer`'s replacement):
+/// eight static queries, each traced on some lanes only, a `for (;;)` over `Proceed()` guarded
+/// as the trace, a count that aborts, guarded committed reads, group-shared stores by lane
+/// prefix, and a first-lane read.
+const SHAPED: &str = r#"
+#define RS "SRV(t0), UAV(u0)"
+RaytracingAccelerationStructure tlas : register(t0);
+RWStructuredBuffer<uint> outb : register(u0);
+groupshared uint stack[512];
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q0;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q1;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q2;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q3;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q4;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q5;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q6;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q7;
+#define WALK(Q, ON, SALT)                                                             {                                                                                     bool on = ON;                                                                     if (on) {                                                                             RayDesc r = {float3(id.x, SALT, 0), 0.0f, float3(0, 0, 1), 1e9f};                 Q.TraceRayInline(tlas, 2u, 88u, r);                                           }                                                                                 uint count = 0;                                                                   for (;;) {                                                                            bool more = on ? Q.Proceed() : false;                                             if (!more) break;                                                                 count++;                                                                          if (count > 65534u) { Q.Abort(); break; }                                         if (Q.CandidateTriangleRayT() < 1e8f) Q.CommitNonOpaqueTriangleHit();         }                                                                                 if (on) {                                                                             total += Q.CommittedStatus() == COMMITTED_NOTHING ? 1u : 100u;                }                                                                             }
+[RootSignature(RS)]
+[WaveSize(32)]
+[numthreads(32, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    uint first = WaveReadLaneFirst(gi);
+    uint below = countbits(WaveGetLaneIndex() >= 32u ? 0xFFFFFFFFu : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+    stack[(below << 2u) >> 2u] = 0xFFFFFFFFu;
+    uint total = 0;
+    WALK(q0, (id.x & 1u) == 0u, 0)
+    WALK(q1, (id.x & 3u) != 1u, 1)
+    if (total != 0u) {
+        WALK(q2, (id.x & 2u) == 0u, 2)
+        WALK(q3, true, 3)
+    }
+    WALK(q4, (id.x % 3u) == 0u, 4)
+    WALK(q5, (id.x % 5u) != 0u, 5)
+    WALK(q6, total > 2u, 6)
+    WALK(q7, (id.x & 7u) == 7u, 7)
+    uint lanes = WaveActiveSum(1u);
+    outb[id.x % 4096u] = total + first + stack[below] * 0u + lanes * 100000u;
+}
+"#;
+
+const SOURCE: &str = r#"
+#define RS "SRV(t0), UAV(u0)"
+RaytracingAccelerationStructure tlas : register(t0);
+RWStructuredBuffer<uint> outb : register(u0);
+#ifdef STATIC_QUERY
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q;
+#endif
+[RootSignature(RS)]
+#ifdef WAVE
+[WaveSize(WAVE)]
+#endif
+[numthreads(GROUP, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+#ifndef STATIC_QUERY
+    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q;
+#endif
+    RayDesc r;
+    r.Origin = float3(id.x, 0, 0);
+    r.Direction = float3(0, 0, 1);
+    r.TMin = 0;
+    r.TMax = 1e9;
+    q.TraceRayInline(tlas, 2u, 0xFFu, r);
+    uint n = 0;
+    while (q.Proceed()) {
+        n++;
+        if (n >= 0xFFFFu) {
+            q.Abort();
+        }
+    }
+    uint lanes = WaveActiveSum(1u);
+    outb[id.x % 4096u] = n + (q.CommittedStatus() == COMMITTED_NOTHING ? 1000u : 0u) + lanes * 100000u;
+}
+"#;
+
+fn dxc() -> PathBuf {
+    std::env::var_os("DXC").map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe")
+    })
+}
+
+fn compile(defines: &[&str]) -> Vec<u8> {
+    compile_source(SOURCE, defines)
+}
+
+fn compile_source(source: &str, defines: &[&str]) -> Vec<u8> {
+    compile_source_with(source, defines, false)
+}
+
+/// As [`compile_source`]; `native16`: with `-enable-16bit-types`.
+fn compile_source_with(source: &str, defines: &[&str], native16: bool) -> Vec<u8> {
+    let dir = std::env::temp_dir().join(format!("larp-rt-wave-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("probe.hlsl");
+    let out = dir.join(format!("probe-{}.dxil", defines.join("-").replace('=', "_")));
+    std::fs::write(&src, source).unwrap();
+    let mut cmd = std::process::Command::new(dxc());
+    if native16 {
+        cmd.arg("-enable-16bit-types");
+    }
+    cmd.args(["-T", "cs_6_6", "-E", "main", "-O3", "-Fo"]).arg(&out);
+    for d in defines {
+        cmd.arg("-D").arg(d);
+    }
+    cmd.arg(&src);
+    let made = cmd.output().expect("run dxc");
+    assert!(made.status.success(), "dxc: {}", String::from_utf8_lossy(&made.stderr));
+    std::fs::read(&out).unwrap()
+}
+
+fn buffer(device: &ID3D12Device5, bytes: u64, heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES, uav: bool) -> ID3D12Resource {
+    let props = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes.max(256),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation of a buffer.
+    unsafe { device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }
+        .expect("CreateCommittedResource");
+    made.unwrap()
+}
+
+/// Runs the probe once; what each lane wrote, or why it did not finish.
+fn run(device: &ID3D12Device5, queue: &ID3D12CommandQueue, code: &[u8], group: u32) -> Result<Vec<u32>, String> {
+    run_groups(device, queue, code, 4096 / group)
+}
+
+fn run_groups(device: &ID3D12Device5, queue: &ID3D12CommandQueue, code: &[u8], groups: u32) -> Result<Vec<u32>, String> {
+    run_mode(device, queue, code, groups, false)
+}
+
+/// As [`run_groups`]; `indirect`: the dispatch is an `ExecuteIndirect` of one record read from
+/// a buffer, as the title's ray-traced programs are dispatched.
+fn run_mode(device: &ID3D12Device5, queue: &ID3D12CommandQueue, code: &[u8], groups: u32, indirect: bool) -> Result<Vec<u32>, String> {
+    const LANES: u32 = 4096;
+    // SAFETY: plain D3D12 object creation, recording and execution, with a fence wait.
+    unsafe {
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, code).map_err(|e| format!("root: {e}"))?;
+        let pso: ID3D12PipelineState = device
+            .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            })
+            .map_err(|e| format!("pipeline: {e}"))?;
+        // The empty top level.
+        let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE,
+            NumDescs: 0,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            ..Default::default()
+        };
+        let mut pre = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut pre);
+        let tlas = buffer(
+            device,
+            pre.ResultDataMaxSizeInBytes,
+            D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+            true,
+        );
+        let scratch = buffer(device, pre.ScratchDataSizeInBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, true);
+        let out = buffer(device, u64::from(LANES) * 4, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, true);
+        let back = buffer(device, u64::from(LANES) * 4, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false);
+        let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let list: ID3D12GraphicsCommandList4 =
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+        list.BuildRaytracingAccelerationStructure(
+            &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                DestAccelerationStructureData: tlas.GetGPUVirtualAddress(),
+                Inputs: inputs,
+                SourceAccelerationStructureData: 0,
+                ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
+            },
+            None,
+        );
+        let uav = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::transmute_copy(&tlas) }),
+            },
+            ..Default::default()
+        };
+        list.ResourceBarrier(&[uav]);
+        list.SetComputeRootSignature(&root);
+        list.SetPipelineState(&pso);
+        list.SetComputeRootShaderResourceView(0, tlas.GetGPUVirtualAddress());
+        list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+        // Kept alive until the wait below.
+        let mut keep: Vec<ID3D12Resource> = Vec::new();
+        let mut keep_sig: Option<ID3D12CommandSignature> = None;
+        if indirect {
+            let args = buffer(device, 12, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false);
+            let mut p = std::ptr::null_mut();
+            args.Map(0, None, Some(&mut p)).unwrap();
+            std::ptr::copy_nonoverlapping([groups, 1u32, 1u32].as_ptr(), p.cast::<u32>(), 3);
+            args.Unmap(0, None);
+            let arg = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() };
+            let mut sig: Option<ID3D12CommandSignature> = None;
+            device
+                .CreateCommandSignature(
+                    &D3D12_COMMAND_SIGNATURE_DESC { ByteStride: 12, NumArgumentDescs: 1, pArgumentDescs: &arg, NodeMask: 0 },
+                    None,
+                    &mut sig,
+                )
+                .map_err(|e| format!("signature: {e}"))?;
+            let sig = sig.unwrap();
+            list.ExecuteIndirect(&sig, 1, &args, 0, None, 0);
+            keep.push(args);
+            keep_sig = Some(sig);
+        } else {
+            list.Dispatch(groups, 1, 1);
+        }
+        list.CopyResource(&back, &out);
+        list.Close().unwrap();
+        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        queue.Signal(&fence, 1).unwrap();
+        let event = CreateEventW(None, false, false, None).unwrap();
+        fence.SetEventOnCompletion(1, event).unwrap();
+        let waited = WaitForSingleObject(event, 30_000);
+        let _ = CloseHandle(event);
+        if waited.0 != 0 {
+            return Err(format!("not finished in 30 s; device: {:?}", device.GetDeviceRemovedReason()));
+        }
+        drop((keep, keep_sig));
+        if let Err(e) = device.GetDeviceRemovedReason() {
+            return Err(format!("device removed: {e}"));
+        }
+        let mut p = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut p)).unwrap();
+        let words = std::slice::from_raw_parts(p.cast::<u32>(), LANES as usize).to_vec();
+        back.Unmap(0, None);
+        Ok(words)
+    }
+}
+
+fn device_and_queue() -> (ID3D12Device5, ID3D12CommandQueue) {
+    let mut device: Option<ID3D12Device5> = None;
+    // SAFETY: plain device creation on the default adapter.
+    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("D3D12CreateDevice");
+    let device = device.unwrap();
+    // SAFETY: plain queue creation.
+    let queue: ID3D12CommandQueue = unsafe {
+        device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+    }
+    .unwrap();
+    (device, queue)
+}
+
+#[test]
+#[ignore = "runs on the host card; may remove the device (TDR) where the shape hangs"]
+fn rayquery_title_shape_on_hardware() {
+    let code = compile_source(SHAPED, &[]);
+    for groups in [128u32, 65_535] {
+        let (device, queue) = device_and_queue();
+        match run_groups(&device, &queue, &code, groups) {
+            Ok(words) => println!("title shape, {groups} groups: finished; lane 0 wrote {}", words[0]),
+            Err(why) => println!("title shape, {groups} groups: FAILED: {why}"),
+        }
+    }
+}
+
+#[test]
+#[ignore = "runs on the host card; may remove the device (TDR) where a wave size hangs"]
+fn rayquery_wave_sizes_on_hardware() {
+    let variants: &[(&str, &[&str], u32)] = &[
+        ("no WaveSize, group 64", &["GROUP=64"], 64),
+        ("WaveSize(16), group 16", &["GROUP=16", "WAVE=16"], 16),
+        ("WaveSize(32), group 32", &["GROUP=32", "WAVE=32"], 32),
+        ("WaveSize(32), group 32, static query", &["GROUP=32", "WAVE=32", "STATIC_QUERY=1"], 32),
+    ];
+    for (name, defines, group) in variants {
+        let code = compile(defines);
+        let mut device: Option<ID3D12Device5> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("D3D12CreateDevice");
+        let device = device.unwrap();
+        // SAFETY: plain queue creation.
+        let queue: ID3D12CommandQueue = unsafe {
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+        }
+        .unwrap();
+        match run(&device, &queue, &code, *group) {
+            Ok(words) => {
+                let first = words[0];
+                let same = words.iter().all(|&w| w == first);
+                println!("{name}: finished; lane 0 wrote {first} (lanes {} candidates {} nothing {}), all lanes equal {same}",
+                    first / 100_000, first % 1000, (first % 100_000) / 1000);
+            }
+            Err(why) => println!("{name}: FAILED: {why}"),
+        }
+    }
+}
+
+#[test]
+#[ignore = "runs on the host card; may remove the device (TDR) where the shape hangs"]
+fn rayquery_indirect_on_hardware() {
+    let shapes: [(&str, Vec<u8>); 2] = [
+        ("title shape", compile_source(SHAPED, &[])),
+        ("plain wave32", compile(&["GROUP=32", "WAVE=32", "STATIC_QUERY=1"])),
+    ];
+    for (name, code) in &shapes {
+        for groups in [128u32, 65_535] {
+            let (device, queue) = device_and_queue();
+            match run_mode(&device, &queue, code, groups, true) {
+                Ok(words) => println!("{name}, ExecuteIndirect {groups} groups: finished; lane 0 wrote {}", words[0]),
+                Err(why) => println!("{name}, ExecuteIndirect {groups} groups: FAILED: {why}"),
+            }
+        }
+    }
+}
+
+/// The largest shader-visible view heap the host card takes (binary search), against what the
+/// title needs: its heap (1,245,184 views in the retail game) plus the lists' slots.
+#[test]
+#[ignore = "runs on the host card"]
+fn view_heap_limit_on_hardware() {
+    let (device, _queue) = device_and_queue();
+    let fits = |n: u32| -> bool {
+        // SAFETY: plain heap creation; released at once.
+        let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: n,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        };
+        made.is_ok()
+    };
+    let (mut lo, mut hi) = (1_000_000u32, 1u32 << 24);
+    if fits(hi) {
+        println!("view heap: takes {hi}");
+        return;
+    }
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) { lo = mid } else { hi = mid }
+    }
+    let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+    // SAFETY: plain feature query.
+    unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut opts).cast(), size_of_val(&opts) as u32) }.unwrap();
+    println!("view heap: largest shader-visible {lo}; binding tier {:?}; title needs 1245184 + 2 + {} + {} = {}",
+        opts.ResourceBindingTier, 1u32 << 17, 1u32 << 18, 1_245_184u32 + 2 + (1 << 17) + (1 << 18));
+}
+
+/// The translation's f16 narrowing (`larp_shader` `lower.rs` `f16_bits`, to nearest even)
+/// against the card's own `f32tof16`, over one sixteenth of all f32 bit patterns
+/// (`CHUNK`). `outb[0]`: mismatches outside NaN; `outb[1]`: NaN mismatches; from
+/// `outb[2]`: the first mismatches (input, card, reference).
+const F16_SOURCE: &str = r#"
+#define RS "SRV(t0), UAV(u0)"
+RWStructuredBuffer<uint> outb : register(u0);
+uint reference(uint x) {
+    uint sign = (x >> 16) & 0x8000u;
+    uint a = x & 0x7FFFFFFFu;
+    uint rebased = a - 0x38000000u;
+    uint lsb = (rebased >> 13) & 1u;
+    uint normal = (rebased + 0xFFFu + lsb) >> 13;
+    if (normal >= 0x7C00u) normal = 0x7C00u;
+    if (a == 0x7F800000u) normal = 0x7C00u;
+    uint e = a >> 23;
+    uint s = 126u - e;
+    if (s > 31u) s = 31u;
+    uint mant = (a & 0x7FFFFFu) | 0x800000u;
+    if (e == 0u) mant = 0u;
+    uint q = mant >> s;
+    uint s1 = s - 1u;
+    uint halfbit = (mant >> s1) & 1u;
+    uint below = (1u << s1) - 1u;
+    uint rest = (mant & below) != 0u ? 1u : 0u;
+    uint tie = rest | (q & 1u);
+    uint den = q + (halfbit & tie);
+    uint r = a < 0x38800000u ? den : normal;
+    if (a > 0x7F800000u) r = ((a >> 13) & 0x3FFu) | 0x7E00u;
+    return r | sign;
+}
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    // 4096 groups of 64 threads, 1024 values each: 2^28 values, the CHUNK-th sixteenth.
+    uint base = (CHUNK << 28) + id.x * 1024u;
+    for (uint i = 0; i < 1024u; i++) {
+        uint x = base + i;
+#ifdef NATIVE_HALF
+        uint card = (uint)asuint16((half)asfloat(x));
+#else
+        uint card = f32tof16(asfloat(x)) & 0xFFFFu;
+#endif
+        uint want = reference(x);
+        if (card != want) {
+            bool nan = (x & 0x7FFFFFFFu) > 0x7F800000u;
+            uint n;
+            InterlockedAdd(outb[nan ? 1 : 0], 1u, n);
+            if (!nan && n < 1300u) {
+                outb[2 + n * 3] = x;
+                outb[3 + n * 3] = card;
+                outb[4 + n * 3] = want;
+            }
+        }
+    }
+}
+"#;
+
+#[test]
+#[ignore = "runs on the host card"]
+fn f16_narrowing_matches_the_card() {
+    let (device, queue) = device_and_queue();
+    let (mut other, mut nan) = (0u64, 0u64);
+    let mut shown = 0;
+    for chunk in 0..16u32 {
+        let chunk_define = format!("CHUNK={chunk}u");
+        let native = std::env::var_os("F16_NATIVE").is_some();
+        let defines: Vec<&str> = if native { vec![&chunk_define, "NATIVE_HALF=1"] } else { vec![&chunk_define] };
+        let code = compile_source_with(F16_SOURCE, &defines, native);
+        let words = run_groups(&device, &queue, &code, 4096).expect("ran");
+        other += u64::from(words[0]);
+        nan += u64::from(words[1]);
+        for k in 0..(words[0].min(1300) as usize) {
+            if k < 6 {
+                println!("chunk {chunk}: {:#010x} card {:#06x} reference {:#06x}", words[2 + k * 3], words[3 + k * 3], words[4 + k * 3]);
+                shown += 1;
+            }
+        }
+        println!("chunk {chunk}: {} mismatches outside NaN, {} NaN mismatches", words[0], words[1]);
+    }
+    println!("all f32: {other} mismatches outside NaN, {nan} NaN mismatches");
+    assert_eq!(other, 0, "the card's f32tof16 differs from the translation's narrowing outside NaN");
+}

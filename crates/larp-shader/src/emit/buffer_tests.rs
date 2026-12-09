@@ -803,6 +803,57 @@ mod gpu {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// With the Intel form for native halves (`lower::native_half_narrow`), each 16-bit float
+    /// result rounded to nearest even (`v_cvt_f16_f32`, `v_add_f16`, `v_pk_fma_f16`) is the
+    /// same on the card as the narrowing on the bits gives: the same programs translated with
+    /// and without the form, on edge values and 2048 random ones each. The card only: WARP's
+    /// `fptrunc` rounds toward zero, and the form is for an Intel card (where it is on).
+    #[test]
+    #[ignore = "runs on the host card, an Intel one (the form is Intel's)"]
+    fn native_half_narrowing_keeps_every_bit_on_the_card() {
+        use super::super::lower::{INTEL_NATIVE_HALF, TEST_INTEL_FORMS};
+        // v_pk_fma_f16 v0, v1, v2, v3 (both halves).
+        let pk_fma = [0xCC0E_4000u32, 0x1800_0000 | (vgpr(3) as u32) << 18 | (vgpr(2) as u32) << 9 | vgpr(1) as u32];
+        // v_add_f16 v0, v1, v2.
+        let add = [(0x32u32 << 25) | (2 << 9) | vgpr(1) as u32];
+        let cvt = [vop1(0x0A, 0, vgpr(1))];
+        let mut seed = 0x9E37_79B9u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let edges = [
+            0u32, 0x8000_0000, 0x3F80_0000, 0x477F_E000, 0x477F_F000, 0x4780_0000, 0x7F80_0000, 0xFF80_0000,
+            0x7FC0_0000, 0x7F80_0001, 0x3380_0000, 0x3300_0001, 0x3880_0000, 0x387F_E000, 0x401A_1400, 0x0000_0001,
+        ];
+        let mut cases: Vec<[u32; 4]> = edges.iter().map(|&e| [e, e ^ 0x3C00_3C00, 0x3C00_BC00, 0]).collect();
+        for _ in 0..2048 {
+            cases.push([next(), next(), next(), 0]);
+        }
+        for (name, body) in [("v_cvt_f16_f32", &cvt[..]), ("v_add_f16", &add[..]), ("v_pk_fma_f16", &pk_fma[..])] {
+            let was = TEST_INTEL_FORMS.replace(Some(0));
+            let plain = build_valu_cs(body);
+            TEST_INTEL_FORMS.set(Some(INTEL_NATIVE_HALF));
+            let native = build_valu_cs(body);
+            TEST_INTEL_FORMS.set(was);
+            assert_ne!(plain.dxil, native.dxil, "{name}: the form changed nothing");
+            let mut want = std::collections::HashMap::new();
+            run_cases(&plain, &cases, |label, case, got| {
+                want.insert((label.to_owned(), case), got);
+            });
+            let mut differ = Vec::new();
+            run_cases(&native, &cases, |label, case, got| {
+                let w = want[&(label.to_owned(), case)];
+                if label == "hardware" && w != got && differ.len() < 8 {
+                    differ.push(format!("{label} {case:08x?}: native {got:#010x}, on the bits {w:#010x}"));
+                }
+            });
+            assert!(differ.is_empty(), "{name}: {differ:#?}");
+        }
+    }
+
     mod host_float_tests {
         use super::*;
 
