@@ -551,3 +551,65 @@ fn raw_vector_loads_bound_each_component() {
         }
     }
 }
+
+/// A long chain of D3D9 multiplies (`0 × anything = 0`, `v_mul_legacy_f32`) per lane, in
+/// the form `FORM` picks: 0 the plain product (no legacy rule, a lower bound), 1 two
+/// compares, `or`, select (the translation's), 2 `min(|a|, |b|) == 0`, select.
+const LEGACY_MUL_SOURCE: &str = r#"
+#define RS "SRV(t0), UAV(u0)"
+RaytracingAccelerationStructure scene : register(t0);
+RWStructuredBuffer<uint> outb : register(u0);
+float lm(float a, float b) {
+#if FORM == 0
+    return a * b;
+#elif FORM == 1
+    return ((a == 0.0f) | (b == 0.0f)) ? 0.0f : a * b;
+#elif FORM == 2
+    return (min(abs(a), abs(b)) == 0.0f) ? 0.0f : a * b;
+#elif FORM == 3
+    return (a == 0.0f) ? 0.0f : ((b == 0.0f) ? 0.0f : a * b);
+#elif FORM == 4
+    float m = a * b;
+    return (b == 0.0f) ? 0.0f : ((a == 0.0f) ? 0.0f : m);
+#else
+    return (a * b == 0.0f || a * b != a * b) ? (((a == 0.0f) | (b == 0.0f)) ? 0.0f : a * b) : a * b;
+#endif
+}
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint id : SV_DispatchThreadID) {
+    float x = asfloat(0x3F800000u + (id & 0xFFu));
+    float y = asfloat(0x3F7F0000u + (id >> 8 & 0xFFu));
+    float z = 1e-3f * float(id & 7u);
+    float w = 0.999f;
+    [loop] for (uint k = 0; k < ITER; k++) {
+        x = lm(x, y) + z;
+        y = lm(y, w) + x * 1e-7f;
+        z = lm(z, x);
+        w = lm(w, y) + 1e-6f;
+    }
+    outb[id & 4095u] = asuint(x + y + z + w);
+}
+"#;
+
+#[test]
+#[ignore = "runs on the host card"]
+fn legacy_mul_forms_cost() {
+    let (device, queue) = device_and_queue();
+    let mut words = Vec::new();
+    for form in 0..6u32 {
+        let defines = [format!("FORM={form}"), "ITER=100000u".to_owned()];
+        let d: Vec<&str> = defines.iter().map(String::as_str).collect();
+        let code = compile_source(LEGACY_MUL_SOURCE, &d);
+        let _ = run_groups(&device, &queue, &code, 4096).expect("ran");
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            let got = run_groups(&device, &queue, &code, 4096).expect("ran");
+            times.push(t.elapsed().as_secs_f64() * 1e3);
+            words = got;
+        }
+        times.sort_by(f64::total_cmp);
+        println!("form {form}: median {:.1} ms (min {:.1}), out[0] {:#010x}", times[2], times[0], words[0]);
+    }
+}
