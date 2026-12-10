@@ -379,14 +379,30 @@ fn legacy_plain(h: u64) -> bool {
     named_in(&NAMED, "LARP_LEGACY_PLAIN", h)
 }
 
-/// `LARP_FREE_WAVES=<hash16>,...`: a measuring switch. The compute programs named run in
-/// waves of the size the driver picks, not the console's. Only for a program whose lanes read
+/// The compute programs in waves of the size the driver picks on an Intel card under Windows
+/// unless `LARP_FREE_WAVES` says otherwise, each read through for what [`free_waves`] asks.
+/// Measured in the game on an Arc B580 once the driver had compiled them its second time.
+const INTEL_FREE_WAVES: &[u64] = &[
+    // CS_PedStandardSkinning_8: 0.73 of the time
+    0x5124_16d9_75ac_e48b,
+    // 0.75 of the time
+    0xebe4_e53f_031f_5249,
+];
+
+/// `LARP_FREE_WAVES=<hash16>,...|0`: the compute programs named run in waves of the size the
+/// driver picks, not the console's. Unset, those of [`INTEL_FREE_WAVES`] on an Intel card
+/// under Windows and none elsewhere. Only for a program whose lanes read
 /// nothing of each other and whose wave-wide branches are skips (`s_cbranch_execz` and the
 /// like around code with no lane left): each host wave then is a console wave with the other
 /// lanes off, which takes the same path through the code it has lanes for.
 fn free_waves(h: u64) -> bool {
     static NAMED: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
-    named_in(&NAMED, "LARP_FREE_WAVES", h)
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ASKED.get_or_init(|| std::env::var_os("LARP_FREE_WAVES").is_some()) {
+        named_in(&NAMED, "LARP_FREE_WAVES", h)
+    } else {
+        INTEL_FREE_WAVES.contains(&h) && super::lower::host_is_intel() && !super::on_wine()
+    }
 }
 
 /// The programs whose legacy multiplies are fused by blocks on an Intel card under Windows
