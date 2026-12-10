@@ -25,6 +25,12 @@
 //! [`make_swap_chain`]). It stays for the run; with no frames asked it only
 //! passes the title's frames through (`xefgSwapChainSetEnabled(0)`).
 //!
+//! Intel's shaders take up to some 20 s to compile, which making the proxy
+//! waits for. The title ends itself when its submitting thread stands that
+//! long, so they compile in the background from the first present that
+//! frames are asked at ([`compiled`]), and the proxy is made once they are
+//! ready.
+//!
 //! XeSS-FG needs XeLL: its markers and sleep stand where Reflex's do
 //! ([`crate::reflex`], which uses XeLL in place of NVAPI while XeSS
 //! generates), and the present's id is the frame's XeLL number.
@@ -143,6 +149,8 @@ const INIT_INVERTED_DEPTH: u32 = 1 << 0;
 const INIT_HIGH_RES_MV: u32 = 1 << 2;
 const INIT_JITTERED_MV: u32 = 1 << 4;
 const USE_MAX_SUPPORTED: u32 = u32::MAX;
+/// `XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS`.
+const IN_PROGRESS: i32 = -9;
 const RES_DEPTH: i32 = 1;
 const RES_MOTION_VECTOR: i32 = 2;
 const VALID_UNTIL_NEXT_PRESENT: i32 = 0;
@@ -162,6 +170,8 @@ struct Lib {
     fg_create: unsafe extern "C" fn(*mut c_void, *mut Handle) -> i32,
     fg_set_logging: unsafe extern "C" fn(Handle, i32, LogCallback, *mut c_void) -> i32,
     fg_set_latency: unsafe extern "C" fn(Handle, Handle) -> i32,
+    fg_build: unsafe extern "C" fn(Handle, *mut c_void, u8, u32) -> i32,
+    fg_build_status: unsafe extern "C" fn(Handle) -> i32,
     fg_init_from_desc: unsafe extern "C" fn(
         Handle,
         HWND,
@@ -258,6 +268,8 @@ fn load() -> Result<Lib, String> {
         fg_create: f!(fg, "libxess_fg.dll", c"xefgSwapChainD3D12CreateContext"),
         fg_set_logging: f!(fg, "libxess_fg.dll", c"xefgSwapChainSetLoggingCallback"),
         fg_set_latency: f!(fg, "libxess_fg.dll", c"xefgSwapChainSetLatencyReduction"),
+        fg_build: f!(fg, "libxess_fg.dll", c"xefgSwapChainD3D12BuildPipelines"),
+        fg_build_status: f!(fg, "libxess_fg.dll", c"xefgSwapChainGetPipelineBuildStatus"),
         fg_init_from_desc: f!(fg, "libxess_fg.dll", c"xefgSwapChainD3D12InitFromSwapChainDesc"),
         fg_swap_chain_ptr: f!(fg, "libxess_fg.dll", c"xefgSwapChainD3D12GetSwapChainPtr"),
         fg_properties: f!(fg, "libxess_fg.dll", c"xefgSwapChainGetProperties"),
@@ -400,6 +412,10 @@ struct State {
     /// The XeSS-FG context (0: none), and whether its proxy is our swap chain.
     context: usize,
     proxied: bool,
+    /// The flags the context's shaders are compiled for, since when, and
+    /// whether they are ready.
+    compiling: Option<(u32, std::time::Instant)>,
+    compiled: bool,
     /// Generation on, and the frames generated to each it was set to.
     enabled: bool,
     count: u32,
@@ -414,6 +430,8 @@ struct State {
 static STATE: Mutex<State> = Mutex::new(State {
     context: 0,
     proxied: false,
+    compiling: None,
+    compiled: false,
     enabled: false,
     count: 0,
     kept: VecDeque::new(),
@@ -445,21 +463,110 @@ pub(crate) fn live() -> bool {
 }
 
 /// Whether the host's swap chain is to be made again through XeSS-FG now:
-/// frames are asked of it, its proxy is not ours yet, and a frame with
-/// inputs was submitted (whose flags the proxy is made with). The host
-/// then lets its swap chain go and calls [`make_swap_chain`].
+/// frames are asked of it, its proxy is not ours yet, a frame with inputs
+/// was submitted (whose flags the proxy is made with), and its shaders are
+/// compiled for them ([`compiled`]). The host then lets its swap chain go
+/// and calls [`make_swap_chain`].
 pub(crate) fn wants_swap_chain() -> bool {
     // While the layer's own generation still holds the swap chain (another
     // generator was on), it lets it go at this present first.
     if live() || crate::dlssfg::xess_wanted() == 0 || crate::dlssfg::generated_each() != 0 {
         return false;
     }
-    let Some((inverted, jittered, at_output)) = crate::dlssfg::submitted_flags() else { return false };
-    let flags = if inverted { INIT_INVERTED_DEPTH } else { 0 }
-        | if jittered { INIT_JITTERED_MV } else { 0 }
-        | if at_output { INIT_HIGH_RES_MV } else { 0 };
-    FLAGS.store(PENDING | flags, Release);
-    true
+    let flags = crate::dlssfg::submitted_flags().map(|(inverted, jittered, at_output)| {
+        (if inverted { INIT_INVERTED_DEPTH } else { 0 })
+            | (if jittered { INIT_JITTERED_MV } else { 0 })
+            | (if at_output { INIT_HIGH_RES_MV } else { 0 })
+    });
+    // (asked before the first inputs too: the shaders compile meanwhile)
+    match (compiled(flags), flags) {
+        (true, Some(flags)) => {
+            FLAGS.store(PENDING | flags, Release);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The XeSS-FG context on the host device, joined to XeLL's, or why there
+/// is none.
+fn context(lib: &Lib) -> Result<Handle, String> {
+    let xell = xell().ok_or("no XeLL context")?;
+    let host = crate::host::host().ok_or("no host device")?;
+    let mut context: Handle = std::ptr::null_mut();
+    // SAFETY: the host device and an out handle.
+    let code = unsafe { (lib.fg_create)(host.device.as_raw(), &mut context) };
+    if code != SUCCESS || context.is_null() {
+        return Err(format!("xefgSwapChainD3D12CreateContext: {code} (this card or driver has none)"));
+    }
+    // SAFETY: a live context; the callback lives for the run.
+    unsafe { (lib.fg_set_logging)(context, LOG_WARNING, fg_log, std::ptr::null_mut()) };
+    // SAFETY: two live contexts; XeLL's outlives XeSS-FG's (it is never destroyed).
+    let code = unsafe { (lib.fg_set_latency)(context, xell) };
+    if code != SUCCESS {
+        // SAFETY: the context just made, named nowhere else.
+        unsafe { (lib.fg_destroy)(context) };
+        return Err(format!("xefgSwapChainSetLatencyReduction: {code}"));
+    }
+    Ok(context)
+}
+
+/// Whether Intel's shaders are compiled for a proxy made with `flags`
+/// (`None`: no frame with inputs yet). The first call starts them, in the
+/// library's own background, for the flags of this title's frames (inverted
+/// depth alone); inputs with other flags start them again. Never waits.
+fn compiled(flags: Option<u32>) -> bool {
+    let Ok(lib) = lib() else { return false };
+    let mut state = state();
+    let mut tried = || -> Result<bool, String> {
+        if let Some((of, since)) = state.compiling
+            && !state.compiled
+        {
+            // SAFETY: a live context whose build was started and that has no proxy.
+            match unsafe { (lib.fg_build_status)(state.context as Handle) } {
+                IN_PROGRESS => return Ok(false),
+                SUCCESS => {}
+                code => return Err(format!("xefgSwapChainGetPipelineBuildStatus: {code}")),
+            }
+            state.compiled = true;
+            tracing::info!(
+                flags = format_args!("{of:#x}"),
+                took_ms = since.elapsed().as_millis() as u64,
+                "XeSS frame generation: Intel's shaders are compiled"
+            );
+        }
+        let of = state.compiling.map(|(of, _)| of);
+        if of.is_some() && (flags.is_none() || flags == of) {
+            return Ok(state.compiled);
+        }
+        if state.context != 0 {
+            // SAFETY: a live context with no proxy and no build under way.
+            unsafe { (lib.fg_destroy)(state.context as Handle) };
+            *state = State::default();
+        }
+        let context = context(lib)?;
+        state.context = context as usize;
+        let of = flags.unwrap_or(INIT_INVERTED_DEPTH);
+        // SAFETY: a live context, no pipeline library, not blocking.
+        let code = unsafe { (lib.fg_build)(context, std::ptr::null_mut(), 0, of) };
+        if code != SUCCESS && code != IN_PROGRESS {
+            return Err(format!("xefgSwapChainD3D12BuildPipelines: {code}"));
+        }
+        state.compiling = Some((of, std::time::Instant::now()));
+        tracing::info!(
+            flags = format_args!("{of:#x}"),
+            "XeSS frame generation: Intel's shaders compile in the background; the swap chain is made again once they are ready"
+        );
+        Ok(false)
+    };
+    match tried() {
+        Ok(ready) => ready,
+        Err(why) => {
+            drop(state);
+            give_up(&why);
+            false
+        }
+    }
 }
 
 fn give_up(why: &str) {
@@ -483,31 +590,10 @@ pub(crate) fn make_swap_chain(
     }
     let flags = flags & !PENDING;
     let lib = lib().ok()?;
-    let Some(xell) = xell() else {
-        give_up("no XeLL context");
-        return None;
-    };
-    let host = crate::host::host()?;
     let mut state = state();
+    // (made, and its shaders compiled, by [`compiled`] before a swap chain was asked for)
     if state.context == 0 {
-        let mut context: Handle = std::ptr::null_mut();
-        // SAFETY: the host device and an out handle.
-        let code = unsafe { (lib.fg_create)(host.device.as_raw(), &mut context) };
-        if code != SUCCESS || context.is_null() {
-            give_up(&format!("xefgSwapChainD3D12CreateContext: {code} (this card or driver has none)"));
-            return None;
-        }
-        // SAFETY: a live context; the callback lives for the run.
-        unsafe { (lib.fg_set_logging)(context, LOG_WARNING, fg_log, std::ptr::null_mut()) };
-        // SAFETY: two live contexts; XeLL's outlives XeSS-FG's (it is never destroyed).
-        let code = unsafe { (lib.fg_set_latency)(context, xell) };
-        if code != SUCCESS {
-            // SAFETY: the context just made, named nowhere else.
-            unsafe { (lib.fg_destroy)(context) };
-            give_up(&format!("xefgSwapChainSetLatencyReduction: {code}"));
-            return None;
-        }
-        state.context = context as usize;
+        return None;
     }
     let context = state.context as Handle;
     let params = InitParams {
@@ -553,6 +639,8 @@ pub(crate) fn make_swap_chain(
     };
     MOST.store(most, Relaxed);
     state.proxied = true;
+    state.compiling = None;
+    state.compiled = false;
     state.enabled = false;
     state.count = 0;
     state.previous = None;
@@ -869,8 +957,25 @@ mod tests {
                 crate::reflex::submit_begin();
                 let number = crate::reflex::present_begin();
                 if swap_chain.is_none() {
-                    assert!(wants_swap_chain(), "the proxy is asked for at the first frame with inputs");
+                    // The shaders compile behind presents that go on: asking never waits for them.
+                    let (asked, mut longest) = (std::time::Instant::now(), std::time::Duration::ZERO);
+                    loop {
+                        let called = std::time::Instant::now();
+                        let wants = wants_swap_chain();
+                        longest = longest.max(called.elapsed());
+                        if wants {
+                            break;
+                        }
+                        assert!(crate::dlssfg::xess_wanted() != 0, "given up");
+                        assert!(asked.elapsed().as_secs() < 180, "Intel's shaders are not compiled after 180 s");
+                        std::thread::sleep(std::time::Duration::from_millis(16));
+                    }
+                    println!("compiled after {:?}, the longest question {longest:?}", asked.elapsed());
+                    assert!(longest.as_millis() < 2000, "asking stood {longest:?}");
+                    let made = std::time::Instant::now();
                     swap_chain = Some(make_swap_chain(&factory, &queue, hwnd, &desc).expect("the proxy swap chain"));
+                    println!("the proxy made in {:?}", made.elapsed());
+                    assert!(made.elapsed().as_millis() < 2000, "the proxy took {:?}", made.elapsed());
                     println!("at most {} generated to each frame", MOST.load(Relaxed));
                 }
                 let swap_chain = swap_chain.as_ref().unwrap();

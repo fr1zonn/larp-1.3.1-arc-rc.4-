@@ -318,6 +318,13 @@ fn number() -> u64 {
     LAST.fetch_add(1, Relaxed) + 1
 }
 
+/// The number of a frame no tick gave one, 0 for none. XeLL takes none:
+/// its sleeps come only with a tick, each has to be of the number after the
+/// last one's, and a frame that did not sleep may have no markers.
+fn untimed(api: Option<&Api>) -> u64 {
+    if api.is_some_and(|api| api.xell != 0) { 0 } else { number() }
+}
+
 /// The frame of the tick being run (only the update thread ticks), and the
 /// last one whose heaps flipped.
 static TICK: AtomicU64 = AtomicU64::new(0);
@@ -362,6 +369,9 @@ static NOT_RUN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
 fn mark(api: &Api, frame: u64, kind: Kind) {
+    if frame == 0 {
+        return;
+    }
     if api.streamline {
         if crate::slfg::pcl_marker(frame, kind as u32) != 0 {
             REFUSED.fetch_add(1, Relaxed);
@@ -468,7 +478,7 @@ pub fn frame_posted(token: u64) {
     if !ACTIVE.load(Relaxed) {
         return;
     }
-    let frame = if built != 0 { (built, true) } else { (number(), false) };
+    let frame = if built != 0 { (built, true) } else { (untimed(api()), false) };
     let mut submitting = submitting();
     submitting.posted.push_back(frame);
     while submitting.posted.len() > POSTED {
@@ -483,7 +493,7 @@ pub(crate) fn submit_begin() {
     let Some(api) = api() else { return };
     let frame = {
         let mut submitting = submitting();
-        let frame = submitting.posted.pop_front().unwrap_or_else(|| (number(), false));
+        let frame = submitting.posted.pop_front().unwrap_or_else(|| (untimed(Some(api)), false));
         submitting.current = Some(frame);
         frame.0
     };
@@ -494,7 +504,7 @@ pub(crate) fn submit_begin() {
 /// begins with, for [`present_end`]; 0 without the mode.
 pub(crate) fn present_begin() -> u64 {
     let Some(api) = api() else { return 0 };
-    let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
+    let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (untimed(Some(api)), false));
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
     mark(api, frame, Kind::SubmitEnd);
     mark(api, frame, Kind::PresentStart);
@@ -589,7 +599,26 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_sleep_enabled;
+    use super::*;
+
+    /// XeLL wants each sleep's number to follow the last one's
+    /// ("Sleep() called for frame: 59186 but expected frame: 59185").
+    #[test]
+    fn a_frame_without_a_tick_takes_no_number_of_xells() {
+        unsafe extern "C" fn mode(_: *mut c_void, _: *mut SleepMode) -> i32 {
+            0
+        }
+        unsafe extern "C" fn sleep(_: *mut c_void) -> i32 {
+            0
+        }
+        unsafe extern "C" fn marker(_: *mut c_void, _: *mut Marker) -> i32 {
+            0
+        }
+        let api = |xell| Api { streamline: false, xell, device: 0, set_sleep_mode: mode, sleep, marker };
+        assert_eq!(untimed(Some(&api(1))), 0);
+        assert_ne!(untimed(Some(&api(0))), 0);
+        assert_ne!(untimed(None), 0);
+    }
 
     #[test]
     fn reflex_sleep_defaults_on_and_honors_disable_values() {
