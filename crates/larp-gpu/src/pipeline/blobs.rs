@@ -49,6 +49,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+#[path = "blobs/again.rs"]
+pub(crate) mod again;
 #[cfg(test)]
 #[path = "blobs/hardware_test.rs"]
 mod hardware_test;
@@ -683,7 +685,14 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    pipeline_in(store(), name, kind, create, cached_blob)
+    let made = pipeline_in(store(), name, kind, create, cached_blob);
+    // not one made at the menu for its blob alone: those are let go (a compute one is kept and run)
+    if let Ok(pso) = &made
+        && (kind == "compute" || !WARMING.get().0)
+    {
+        again::watch(name, label_now(), pso);
+    }
+    made
 }
 
 fn pipeline_in<T>(

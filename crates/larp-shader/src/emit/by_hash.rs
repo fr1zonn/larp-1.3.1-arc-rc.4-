@@ -389,13 +389,30 @@ fn free_waves(h: u64) -> bool {
     named_in(&NAMED, "LARP_FREE_WAVES", h)
 }
 
-/// `LARP_LEGACY_BLOCKS=<hash16>,...|all`: the `v_mul_legacy_f32` of the programs named are fused
-/// ones, checked by blocks (`bitcode/legacy.rs`): the same results.
+/// The programs whose legacy multiplies are fused by blocks on an Intel card under Windows
+/// unless `LARP_LEGACY_BLOCKS` says otherwise: those measured faster so in the game on an Arc
+/// B580 (cost per call against programs the switch does not touch, two runs of each kind).
+/// Not every program gains: the hair strands take 1.2 to 1.7 times as long.
+const INTEL_LEGACY_BLOCKS: &[u64] = &[
+    // PS_Textured_Eight, the glass of a window that fills the view: 0.05 of the time
+    0x1af4_a50c_7fb4_0c97,
+    // both 0.9 of the time
+    0x1ea7_e2db_f731_c8dc,
+    0x919b_afe0_17d5_9512,
+];
+
+/// `LARP_LEGACY_BLOCKS=<hash16>,...|all|0`: the `v_mul_legacy_f32` of the programs named are
+/// fused ones, checked by blocks (`bitcode/legacy.rs`): the same results. Unset, those of
+/// [`INTEL_LEGACY_BLOCKS`] on an Intel card under Windows and none elsewhere.
 fn legacy_blocks(h: u64) -> bool {
     static NAMED: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
-    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ALL.get_or_init(|| std::env::var("LARP_LEGACY_BLOCKS").is_ok_and(|v| v.trim() == "all"))
-        || named_in(&NAMED, "LARP_LEGACY_BLOCKS", h)
+    static ALL: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    // `None`: the variable is not set
+    let all = *ALL.get_or_init(|| std::env::var("LARP_LEGACY_BLOCKS").ok().map(|v| v.trim() == "all"));
+    match all {
+        Some(all) => all || named_in(&NAMED, "LARP_LEGACY_BLOCKS", h),
+        None => INTEL_LEGACY_BLOCKS.contains(&h) && super::lower::host_is_intel() && !super::on_wine(),
+    }
 }
 
 /// Whether the switch `var`, a list of 16-digit hashes, names `h`.

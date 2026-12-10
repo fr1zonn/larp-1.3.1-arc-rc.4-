@@ -3420,6 +3420,7 @@ fn create() -> windows::core::Result<Host> {
                  AMD unaffected)"
             );
         }
+        crate::pipeline::set_blobs_again(is_intel());
         let is_amd = adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
