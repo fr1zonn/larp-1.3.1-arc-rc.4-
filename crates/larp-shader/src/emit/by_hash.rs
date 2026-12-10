@@ -363,20 +363,10 @@ pub(super) struct Lowering {
     pub exchanged_adds: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
-    /// [`legacy_plain`].
-    pub legacy_plain: bool,
     /// [`free_waves`].
     pub free_waves: bool,
     /// [`legacy_blocks`].
     pub legacy_blocks: bool,
-}
-
-/// `LARP_LEGACY_PLAIN=<hash16>,...`: a measuring switch, never a default. The `v_mul_legacy_f32`
-/// of the programs named are plain products, WITHOUT `0 * anything = 0`: wrong where a zero
-/// meets an infinity or a NaN. It bounds what any exact cheaper form could gain.
-fn legacy_plain(h: u64) -> bool {
-    static NAMED: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
-    named_in(&NAMED, "LARP_LEGACY_PLAIN", h)
 }
 
 /// The compute programs in waves of the size the driver picks on an Intel card under Windows
@@ -459,7 +449,6 @@ fn lowering_of(h: u64) -> Lowering {
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
-        legacy_plain: legacy_plain(h),
         free_waves: free_waves(h),
         legacy_blocks: legacy_blocks(h),
     }
@@ -478,7 +467,6 @@ thread_local! {
             ordered_views: false,
             exchanged_adds: false,
             uint_buffer: None,
-            legacy_plain: false,
             free_waves: false,
             legacy_blocks: false,
         }) };
@@ -626,7 +614,6 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let digest = host_rules_digest(h, program.as_ref(), r, may_retry_wave32);
     // the switches by name
     let asked = [
-        (legacy_plain(h), "LARP_LEGACY_PLAIN"),
         (free_waves(h), "LARP_FREE_WAVES"),
         (legacy_blocks(h), "LARP_LEGACY_BLOCKS"),
     ];
@@ -771,7 +758,6 @@ fn rules_digest_with_scoped(
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer,
         // In the digest on its own ([`rules_for`]).
-        legacy_plain: _,
         free_waves: _,
         legacy_blocks: _,
     } = l;

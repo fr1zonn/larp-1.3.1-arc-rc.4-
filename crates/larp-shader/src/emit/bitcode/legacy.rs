@@ -3,11 +3,11 @@
 //! The lowering gives each one as two compares, an `or`, a product and a select. On a card
 //! without such an instruction (Intel's) a chain of them costs about 2.4 times the plain
 //! products, and no cheaper form of one multiply alone is exact
-//! (`larp-gpu` `rt_wave_test::legacy_mul_forms_cost`). A block's multiplies together have one:
+//! (`larp-gpu` `card_test::legacy_mul_forms_cost`). A block's multiplies together have one:
 //!
 //! - `fma(a, b, +0.0)` is the legacy product of every two finite factors, the sign of a zero
 //!   included. (A negative product below the least float is -0 by the rule and +0 here:
-//!   `rt_wave_test::fma_with_zero_is_the_legacy_multiply_of_finite_factors`, which also shows why
+//!   `card_test::fma_with_zero_is_the_legacy_multiply_of_finite_factors`, which also shows why
 //!   the call is marked precise.) Where a zero meets an infinity it is a NaN, where the rule
 //!   gives +0.
 //! - A NaN stays one through sums, products, square roots and selects. So the values that leave

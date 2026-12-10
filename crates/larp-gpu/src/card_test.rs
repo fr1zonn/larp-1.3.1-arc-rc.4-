@@ -1,14 +1,6 @@
-//! Hardware probe, run by hand: does the host card finish an inline ray query
-//! (`RayQuery::Proceed` loop over an empty top level) in a compute program at each
-//! wave size? On the Intel Arc B580, every translated program that traces rays
-//! hangs the card where the title enters its world, even against an empty top
-//! level (`LARP_RT_EMPTY=1`) and with the hand-written replacements off; all of
-//! them are forced to `[WaveSize(32)]`, while Intel's ray tracing runs natively
-//! in SIMD16.
-//!
-//! `cargo test --release -p larp-gpu rayquery_wave_sizes -- --ignored --nocapture`
-//! (needs `dxc.exe`: `DXC`, else the Windows Kits 10.0.26100.0). A wave size that
-//! hangs the card ends in a device removal (TDR) after the system's `TdrDelay`.
+//! Hardware tests of what the translation relies on, run by hand on the host card:
+//! `cargo test --release -p larp-gpu card_test -- --ignored --nocapture`
+//! (needs `dxc.exe`: `DXC`, else the Windows Kits 10.0.26100.0).
 
 use std::path::PathBuf;
 
@@ -19,89 +11,10 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DE
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
 
-/// The shape of the title's ray-traced programs (`CS_Primary_GatherVBuffer`'s replacement):
-/// eight static queries, each traced on some lanes only, a `for (;;)` over `Proceed()` guarded
-/// as the trace, a count that aborts, guarded committed reads, group-shared stores by lane
-/// prefix, and a first-lane read.
-const SHAPED: &str = r#"
-#define RS "SRV(t0), UAV(u0)"
-RaytracingAccelerationStructure tlas : register(t0);
-RWStructuredBuffer<uint> outb : register(u0);
-groupshared uint stack[512];
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q0;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q1;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q2;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q3;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q4;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q5;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q6;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q7;
-#define WALK(Q, ON, SALT)                                                             {                                                                                     bool on = ON;                                                                     if (on) {                                                                             RayDesc r = {float3(id.x, SALT, 0), 0.0f, float3(0, 0, 1), 1e9f};                 Q.TraceRayInline(tlas, 2u, 88u, r);                                           }                                                                                 uint count = 0;                                                                   for (;;) {                                                                            bool more = on ? Q.Proceed() : false;                                             if (!more) break;                                                                 count++;                                                                          if (count > 65534u) { Q.Abort(); break; }                                         if (Q.CandidateTriangleRayT() < 1e8f) Q.CommitNonOpaqueTriangleHit();         }                                                                                 if (on) {                                                                             total += Q.CommittedStatus() == COMMITTED_NOTHING ? 1u : 100u;                }                                                                             }
-[RootSignature(RS)]
-[WaveSize(32)]
-[numthreads(32, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
-    uint first = WaveReadLaneFirst(gi);
-    uint below = countbits(WaveGetLaneIndex() >= 32u ? 0xFFFFFFFFu : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
-    stack[(below << 2u) >> 2u] = 0xFFFFFFFFu;
-    uint total = 0;
-    WALK(q0, (id.x & 1u) == 0u, 0)
-    WALK(q1, (id.x & 3u) != 1u, 1)
-    if (total != 0u) {
-        WALK(q2, (id.x & 2u) == 0u, 2)
-        WALK(q3, true, 3)
-    }
-    WALK(q4, (id.x % 3u) == 0u, 4)
-    WALK(q5, (id.x % 5u) != 0u, 5)
-    WALK(q6, total > 2u, 6)
-    WALK(q7, (id.x & 7u) == 7u, 7)
-    uint lanes = WaveActiveSum(1u);
-    outb[id.x % 4096u] = total + first + stack[below] * 0u + lanes * 100000u;
-}
-"#;
-
-const SOURCE: &str = r#"
-#define RS "SRV(t0), UAV(u0)"
-RaytracingAccelerationStructure tlas : register(t0);
-RWStructuredBuffer<uint> outb : register(u0);
-#ifdef STATIC_QUERY
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q;
-#endif
-[RootSignature(RS)]
-#ifdef WAVE
-[WaveSize(WAVE)]
-#endif
-[numthreads(GROUP, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-#ifndef STATIC_QUERY
-    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q;
-#endif
-    RayDesc r;
-    r.Origin = float3(id.x, 0, 0);
-    r.Direction = float3(0, 0, 1);
-    r.TMin = 0;
-    r.TMax = 1e9;
-    q.TraceRayInline(tlas, 2u, 0xFFu, r);
-    uint n = 0;
-    while (q.Proceed()) {
-        n++;
-        if (n >= 0xFFFFu) {
-            q.Abort();
-        }
-    }
-    uint lanes = WaveActiveSum(1u);
-    outb[id.x % 4096u] = n + (q.CommittedStatus() == COMMITTED_NOTHING ? 1000u : 0u) + lanes * 100000u;
-}
-"#;
-
 fn dxc() -> PathBuf {
     std::env::var_os("DXC").map(PathBuf::from).unwrap_or_else(|| {
         PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe")
     })
-}
-
-fn compile(defines: &[&str]) -> Vec<u8> {
-    compile_source(SOURCE, defines)
 }
 
 fn compile_source(source: &str, defines: &[&str]) -> Vec<u8> {
@@ -151,17 +64,7 @@ fn buffer(device: &ID3D12Device5, bytes: u64, heap: D3D12_HEAP_TYPE, state: D3D1
 }
 
 /// Runs the probe once; what each lane wrote, or why it did not finish.
-fn run(device: &ID3D12Device5, queue: &ID3D12CommandQueue, code: &[u8], group: u32) -> Result<Vec<u32>, String> {
-    run_groups(device, queue, code, 4096 / group)
-}
-
 fn run_groups(device: &ID3D12Device5, queue: &ID3D12CommandQueue, code: &[u8], groups: u32) -> Result<Vec<u32>, String> {
-    run_mode(device, queue, code, groups, false)
-}
-
-/// As [`run_groups`]; `indirect`: the dispatch is an `ExecuteIndirect` of one record read from
-/// a buffer, as the title's ray-traced programs are dispatched.
-fn run_mode(device: &ID3D12Device5, queue: &ID3D12CommandQueue, code: &[u8], groups: u32, indirect: bool) -> Result<Vec<u32>, String> {
     const LANES: u32 = 4096;
     // SAFETY: plain D3D12 object creation, recording and execution, with a fence wait.
     unsafe {
@@ -217,31 +120,7 @@ fn run_mode(device: &ID3D12Device5, queue: &ID3D12CommandQueue, code: &[u8], gro
         list.SetPipelineState(&pso);
         list.SetComputeRootShaderResourceView(0, tlas.GetGPUVirtualAddress());
         list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
-        // Kept alive until the wait below.
-        let mut keep: Vec<ID3D12Resource> = Vec::new();
-        let mut keep_sig: Option<ID3D12CommandSignature> = None;
-        if indirect {
-            let args = buffer(device, 12, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false);
-            let mut p = std::ptr::null_mut();
-            args.Map(0, None, Some(&mut p)).unwrap();
-            std::ptr::copy_nonoverlapping([groups, 1u32, 1u32].as_ptr(), p.cast::<u32>(), 3);
-            args.Unmap(0, None);
-            let arg = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() };
-            let mut sig: Option<ID3D12CommandSignature> = None;
-            device
-                .CreateCommandSignature(
-                    &D3D12_COMMAND_SIGNATURE_DESC { ByteStride: 12, NumArgumentDescs: 1, pArgumentDescs: &arg, NodeMask: 0 },
-                    None,
-                    &mut sig,
-                )
-                .map_err(|e| format!("signature: {e}"))?;
-            let sig = sig.unwrap();
-            list.ExecuteIndirect(&sig, 1, &args, 0, None, 0);
-            keep.push(args);
-            keep_sig = Some(sig);
-        } else {
-            list.Dispatch(groups, 1, 1);
-        }
+        list.Dispatch(groups, 1, 1);
         list.CopyResource(&back, &out);
         list.Close().unwrap();
         queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
@@ -254,7 +133,6 @@ fn run_mode(device: &ID3D12Device5, queue: &ID3D12CommandQueue, code: &[u8], gro
         if waited.0 != 0 {
             return Err(format!("not finished in 30 s; device: {:?}", device.GetDeviceRemovedReason()));
         }
-        drop((keep, keep_sig));
         if let Err(e) = device.GetDeviceRemovedReason() {
             return Err(format!("device removed: {e}"));
         }
@@ -277,69 +155,6 @@ fn device_and_queue() -> (ID3D12Device5, ID3D12CommandQueue) {
     }
     .unwrap();
     (device, queue)
-}
-
-#[test]
-#[ignore = "runs on the host card; may remove the device (TDR) where the shape hangs"]
-fn rayquery_title_shape_on_hardware() {
-    let code = compile_source(SHAPED, &[]);
-    for groups in [128u32, 65_535] {
-        let (device, queue) = device_and_queue();
-        match run_groups(&device, &queue, &code, groups) {
-            Ok(words) => println!("title shape, {groups} groups: finished; lane 0 wrote {}", words[0]),
-            Err(why) => println!("title shape, {groups} groups: FAILED: {why}"),
-        }
-    }
-}
-
-#[test]
-#[ignore = "runs on the host card; may remove the device (TDR) where a wave size hangs"]
-fn rayquery_wave_sizes_on_hardware() {
-    let variants: &[(&str, &[&str], u32)] = &[
-        ("no WaveSize, group 64", &["GROUP=64"], 64),
-        ("WaveSize(16), group 16", &["GROUP=16", "WAVE=16"], 16),
-        ("WaveSize(32), group 32", &["GROUP=32", "WAVE=32"], 32),
-        ("WaveSize(32), group 32, static query", &["GROUP=32", "WAVE=32", "STATIC_QUERY=1"], 32),
-    ];
-    for (name, defines, group) in variants {
-        let code = compile(defines);
-        let mut device: Option<ID3D12Device5> = None;
-        // SAFETY: plain device creation on the default adapter.
-        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("D3D12CreateDevice");
-        let device = device.unwrap();
-        // SAFETY: plain queue creation.
-        let queue: ID3D12CommandQueue = unsafe {
-            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
-        }
-        .unwrap();
-        match run(&device, &queue, &code, *group) {
-            Ok(words) => {
-                let first = words[0];
-                let same = words.iter().all(|&w| w == first);
-                println!("{name}: finished; lane 0 wrote {first} (lanes {} candidates {} nothing {}), all lanes equal {same}",
-                    first / 100_000, first % 1000, (first % 100_000) / 1000);
-            }
-            Err(why) => println!("{name}: FAILED: {why}"),
-        }
-    }
-}
-
-#[test]
-#[ignore = "runs on the host card; may remove the device (TDR) where the shape hangs"]
-fn rayquery_indirect_on_hardware() {
-    let shapes: [(&str, Vec<u8>); 2] = [
-        ("title shape", compile_source(SHAPED, &[])),
-        ("plain wave32", compile(&["GROUP=32", "WAVE=32", "STATIC_QUERY=1"])),
-    ];
-    for (name, code) in &shapes {
-        for groups in [128u32, 65_535] {
-            let (device, queue) = device_and_queue();
-            match run_mode(&device, &queue, code, groups, true) {
-                Ok(words) => println!("{name}, ExecuteIndirect {groups} groups: finished; lane 0 wrote {}", words[0]),
-                Err(why) => println!("{name}, ExecuteIndirect {groups} groups: FAILED: {why}"),
-            }
-        }
-    }
 }
 
 /// The largest shader-visible view heap the host card takes (binary search), against what the

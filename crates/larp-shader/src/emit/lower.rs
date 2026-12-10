@@ -2381,7 +2381,7 @@ pub fn lds_wave_fence_on() -> bool {
 /// (`Lower::f16_bits`, every 16-bit float result: `v_add_f16`, `v_pk_fma_f16`...) is a native
 /// `fptrunc float to half` instead of ~45 integer operations on its bits. On an Arc B580
 /// (driver 32.0.101.9175) the two agree on all 2^32 f32 bit patterns, NaNs included
-/// (`larp-gpu` `rt_wave_test::f16_narrowing_matches_the_card`); the card's `f32tof16`
+/// (`larp-gpu` `card_test::f16_narrowing_matches_the_card`); the card's `f32tof16`
 /// does not (it rounds toward zero and clamps). Rounding toward zero stays on the bits.
 pub fn native_half_narrow() -> bool {
     intel_forms() & INTEL_NATIVE_HALF != 0
@@ -5901,9 +5901,6 @@ impl<'a> Lower<'a> {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
-        if super::by_hash::current_lowering().legacy_plain {
-            return m;
-        }
         let zero = self.s.m.f32(0);
         // NVIDIA host float fast-path (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4):
         // check only the non-constant factor when one factor is a finite non-zero constant;
@@ -10574,7 +10571,7 @@ impl<'a> Lower<'a> {
     /// With [`raw_vector_loads`], four dwords at a time are one `rawBufferLoad` of four
     /// components at the first dword's address: the card bounds each component of a raw load
     /// alone, as the console bounds each dword (an Arc B580: `larp-gpu`
-    /// `rt_wave_test::raw_vector_loads_bound_each_component`), so each component reads what
+    /// `card_test::raw_vector_loads_bound_each_component`), so each component reads what
     /// the dword's own load reads, past the view's end included. The one difference: a first
     /// offset within 12 bytes (and the view's shift) below 2^32, a record before the first
     /// (`(x - 1) * stride`), where the console reads zeros: there every component reads zero,
