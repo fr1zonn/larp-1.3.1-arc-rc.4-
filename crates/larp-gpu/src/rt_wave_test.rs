@@ -554,7 +554,13 @@ fn raw_vector_loads_bound_each_component() {
 
 /// A long chain of D3D9 multiplies (`0 × anything = 0`, `v_mul_legacy_f32`) per lane, in
 /// the form `FORM` picks: 0 the plain product (no legacy rule, a lower bound), 1 two
-/// compares, `or`, select (the translation's), 2 `min(|a|, |b|) == 0`, select.
+/// compares, `or`, select (the translation's), 2 `min(|a|, |b|) == 0`, select. Forms 6 and 7
+/// compute the whole step with plain products and, behind a branch, again with form 1 when a
+/// result is not finite (6: the bits of each result; 7: one sum of `result * 0`, NaN when any
+/// of them is not finite); 8 checks once every 8 steps, as a long block of the title's would.
+/// A zero's sign may differ there, which 6 alone looks at. Form 9 is 8 with `fma(a, b, +0)` in
+/// place of the product, which has the legacy rule's zero too, and looks for a NaN alone
+/// ([`fma_with_zero_is_the_legacy_multiply_of_finite_factors`]).
 const LEGACY_MUL_SOURCE: &str = r#"
 #define RS "SRV(t0), UAV(u0)"
 RaytracingAccelerationStructure scene : register(t0);
@@ -562,7 +568,7 @@ RWStructuredBuffer<uint> outb : register(u0);
 float lm(float a, float b) {
 #if FORM == 0
     return a * b;
-#elif FORM == 1
+#elif FORM == 1 || FORM >= 6
     return ((a == 0.0f) | (b == 0.0f)) ? 0.0f : a * b;
 #elif FORM == 2
     return (min(abs(a), abs(b)) == 0.0f) ? 0.0f : a * b;
@@ -583,10 +589,62 @@ void main(uint id : SV_DispatchThreadID) {
     float z = 1e-3f * float(id & 7u);
     float w = 0.999f;
     [loop] for (uint k = 0; k < ITER; k++) {
+#if FORM >= 8
+        precise float px = x, py = y, pz = z, pw = w;
+        [unroll] for (uint s = 0; s < 8; s++) {
+#if FORM == 8
+            px = px * py + pz;
+            py = py * pw + px * 1e-7f;
+            pz = pz * px;
+            pw = pw * py + 1e-6f;
+#else
+            px = mad(px, py, 0.0f) + pz;
+            py = mad(py, pw, 0.0f) + px * 1e-7f;
+            pz = mad(pz, px, 0.0f);
+            pw = mad(pw, py, 0.0f) + 1e-6f;
+#endif
+        }
+#if FORM == 8
+        precise float sum = mad(pw, 0.0f, mad(pz, 0.0f, mad(py, 0.0f, px * 0.0f)));
+        [branch] if (!(sum == 0.0f)) {
+#else
+        [branch] if (isnan(px) || isnan(py) || isnan(pz) || isnan(pw)) {
+#endif
+            px = x; py = y; pz = z; pw = w;
+            [unroll] for (uint t = 0; t < 8; t++) {
+                px = lm(px, py) + pz;
+                py = lm(py, pw) + px * 1e-7f;
+                pz = lm(pz, px);
+                pw = lm(pw, py) + 1e-6f;
+            }
+        }
+        x = px; y = py; z = pz; w = pw;
+        k += 7;
+#elif FORM >= 6
+        precise float px = x * y + z;
+        precise float py = y * w + px * 1e-7f;
+        precise float pz = z * px;
+        precise float pw = w * py + 1e-6f;
+#if FORM == 6
+        bool bad = ((asuint(px) & 0x7FFFFFFFu) - 1u >= 0x7F7FFFFFu) | ((asuint(py) & 0x7FFFFFFFu) - 1u >= 0x7F7FFFFFu)
+            | ((asuint(pz) & 0x7FFFFFFFu) - 1u >= 0x7F7FFFFFu) | ((asuint(pw) & 0x7FFFFFFFu) - 1u >= 0x7F7FFFFFu);
+#else
+        precise float sum = mad(pw, 0.0f, mad(pz, 0.0f, mad(py, 0.0f, px * 0.0f)));
+        bool bad = !(sum == 0.0f);
+#endif
+        [branch] if (bad) {
+            px = lm(x, y) + z;
+            py = lm(y, w) + px * 1e-7f;
+            pz = lm(z, px);
+            pw = lm(w, py) + 1e-6f;
+        }
+        x = px; y = py; z = pz; w = pw;
+#else
         x = lm(x, y) + z;
         y = lm(y, w) + x * 1e-7f;
         z = lm(z, x);
         w = lm(w, y) + 1e-6f;
+#endif
     }
     outb[id & 4095u] = asuint(x + y + z + w);
 }
@@ -597,7 +655,7 @@ void main(uint id : SV_DispatchThreadID) {
 fn legacy_mul_forms_cost() {
     let (device, queue) = device_and_queue();
     let mut words = Vec::new();
-    for form in 0..6u32 {
+    for form in 0..10u32 {
         let defines = [format!("FORM={form}"), "ITER=100000u".to_owned()];
         let d: Vec<&str> = defines.iter().map(String::as_str).collect();
         let code = compile_source(LEGACY_MUL_SOURCE, &d);
@@ -611,5 +669,86 @@ fn legacy_mul_forms_cost() {
         }
         times.sort_by(f64::total_cmp);
         println!("form {form}: median {:.1} ms (min {:.1}), out[0] {:#010x}", times[2], times[0], words[0]);
+    }
+}
+
+/// `fma(a, b, +0.0)` against the legacy multiply (`0 * anything = +0`): pairs of every class of
+/// float (word 0: pairs where the two differ in bits and the fma is no NaN; word 1: pairs where
+/// the fma is a NaN and no factor is a NaN or infinite; words 2 and 3: the first such pair;
+/// word 4: NaNs given where the legacy rule gives +0, the pairs a block has to compute again;
+/// word 5: negative products below the least float, -0 by the legacy rule and +0 here).
+const LEGACY_FMA_SOURCE: &str = r#"
+#define RS "SRV(t0), UAV(u0)"
+RaytracingAccelerationStructure scene : register(t0);
+RWStructuredBuffer<uint> outb : register(u0);
+uint hash(uint x) {
+    x ^= x >> 16; x *= 0x7FEB352Du; x ^= x >> 15; x *= 0x846CA68Bu; x ^= x >> 16;
+    return x;
+}
+uint pick(uint h, uint r) {
+    uint sign = h << 31;
+    switch (h >> 1 & 15u) {
+        case 0: return sign;                                  // zeros
+        case 1: return sign | 0x7F800000u;                    // infinities
+        case 2: return sign | 0x7FC00000u | (r & 0x3FFFFFu);  // NaNs
+        case 3: return sign | (r & 0x7FFFFFu);                // denormals
+        case 4: return sign | 0x00800000u | (r & 0xFFFFFFu);  // least normals
+        case 5: return sign | 0x7F000000u | (r & 0x7FFFFFu);  // greatest
+        case 6: return sign | 0x1F800000u + (r & 0x1FFFFFFu); // products around the least normal
+        case 7: return sign | 0x3F800000u;
+        default: return r;
+    }
+}
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint id : SV_DispatchThreadID) {
+    uint different = 0, strange = 0, again = 0, under = 0;
+    for (uint k = 0; k < 4096; k++) {
+        uint n = id * 4096u + k;
+        uint h = hash(n), r = hash(n ^ 0x9E3779B9u), q = hash(n + 0x3C6EF372u);
+        float a = asfloat(pick(h, r)), b = asfloat(pick(h >> 8, q));
+        precise float legacy = ((a == 0.0f) | (b == 0.0f)) ? 0.0f : a * b;
+#if LOOSE
+        // (as the translation's calls are: without the mark `precise` gives)
+        float fused = mad(a, b, 0.0f);
+#else
+        precise float fused = mad(a, b, 0.0f);
+#endif
+        bool nan = (asuint(fused) & 0x7FFFFFFFu) > 0x7F800000u;
+        bool legacy_nan = (asuint(legacy) & 0x7FFFFFFFu) > 0x7F800000u;
+        bool finite = (asuint(a) & 0x7F800000u) != 0x7F800000u && (asuint(b) & 0x7F800000u) != 0x7F800000u;
+        // a negative product too small for a float: -0 as a product, +0 once 0 is added to it
+        bool least = asuint(legacy) == 0x80000000u && asuint(fused) == 0u && a != 0.0f && b != 0.0f;
+        under += least;
+        bool bad = !nan && !least && asuint(fused) != asuint(legacy), odd = nan && finite;
+        different += bad; strange += odd; again += nan && !legacy_nan;
+        if (bad || odd) {
+            uint was;
+            InterlockedCompareExchange(outb[2], 0u, asuint(a), was);
+            if (was == 0u) outb[3] = asuint(b);
+        }
+    }
+    uint _;
+    InterlockedAdd(outb[0], different, _);
+    InterlockedAdd(outb[1], strange, _);
+    InterlockedAdd(outb[4], again, _);
+    InterlockedAdd(outb[5], under, _);
+}
+"#;
+
+#[test]
+#[ignore = "runs on the host card"]
+fn fma_with_zero_is_the_legacy_multiply_of_finite_factors() {
+    let (device, queue) = device_and_queue();
+    for loose in 0..2u32 {
+    let define = format!("LOOSE={loose}");
+    let code = compile_source(LEGACY_FMA_SOURCE, &[&define]);
+    let words = run_groups(&device, &queue, &code, 1024).expect("ran");
+    print!("loose {loose}: ");
+    println!("different {}, strange {}, first {:#010x} x {:#010x}, to compute again {}, -0 of an underflow given as +0 {}", words[0], words[1], words[2], words[3], words[4], words[5]);
+    assert_eq!(words[1], 0);
+    // (unmarked, the compiler may take the zero away: the product, whose zero may be -0)
+    assert!(loose == 1 || words[0] == 0);
+    assert!(words[4] > 0, "no pair of a zero and an infinity was tried");
     }
 }

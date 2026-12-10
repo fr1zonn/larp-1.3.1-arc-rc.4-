@@ -856,6 +856,16 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
+            #[cfg(test)]
+            if super::by_hash::TEST_PRECISE_FMA.get() {
+                self.m.precise_fmas();
+            }
+            if super::by_hash::current_lowering().legacy_blocks {
+                self.m.precise_fmas();
+                self.m.legacy_by_blocks();
+                // (the parts of the multiplies, and the fused one's declaration if none is)
+                self.m.optimise(super::bitcode::opt::DEAD);
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),

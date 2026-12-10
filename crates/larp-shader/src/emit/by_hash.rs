@@ -365,6 +365,10 @@ pub(super) struct Lowering {
     pub uint_buffer: Option<(u8, u32)>,
     /// [`legacy_plain`].
     pub legacy_plain: bool,
+    /// [`free_waves`].
+    pub free_waves: bool,
+    /// [`legacy_blocks`].
+    pub legacy_blocks: bool,
 }
 
 /// `LARP_LEGACY_PLAIN=<hash16>,...`: a measuring switch, never a default. The `v_mul_legacy_f32`
@@ -372,9 +376,33 @@ pub(super) struct Lowering {
 /// meets an infinity or a NaN. It bounds what any exact cheaper form could gain.
 fn legacy_plain(h: u64) -> bool {
     static NAMED: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
-    NAMED
+    named_in(&NAMED, "LARP_LEGACY_PLAIN", h)
+}
+
+/// `LARP_FREE_WAVES=<hash16>,...`: a measuring switch. The compute programs named run in
+/// waves of the size the driver picks, not the console's. Only for a program whose lanes read
+/// nothing of each other and whose wave-wide branches are skips (`s_cbranch_execz` and the
+/// like around code with no lane left): each host wave then is a console wave with the other
+/// lanes off, which takes the same path through the code it has lanes for.
+fn free_waves(h: u64) -> bool {
+    static NAMED: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    named_in(&NAMED, "LARP_FREE_WAVES", h)
+}
+
+/// `LARP_LEGACY_BLOCKS=<hash16>,...|all`: the `v_mul_legacy_f32` of the programs named are fused
+/// ones, checked by blocks (`bitcode/legacy.rs`): the same results.
+fn legacy_blocks(h: u64) -> bool {
+    static NAMED: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALL.get_or_init(|| std::env::var("LARP_LEGACY_BLOCKS").is_ok_and(|v| v.trim() == "all"))
+        || named_in(&NAMED, "LARP_LEGACY_BLOCKS", h)
+}
+
+/// Whether the switch `var`, a list of 16-digit hashes, names `h`.
+fn named_in(named: &std::sync::OnceLock<Vec<u64>>, var: &str, h: u64) -> bool {
+    named
         .get_or_init(|| {
-            let asked = std::env::var("LARP_LEGACY_PLAIN").unwrap_or_default();
+            let asked = std::env::var(var).unwrap_or_default();
             asked.split(',').filter_map(|s| u64::from_str_radix(s.trim(), 16).ok()).collect()
         })
         .contains(&h)
@@ -399,6 +427,8 @@ fn lowering_of(h: u64) -> Lowering {
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
         legacy_plain: legacy_plain(h),
+        free_waves: free_waves(h),
+        legacy_blocks: legacy_blocks(h),
     }
 }
 
@@ -416,6 +446,8 @@ thread_local! {
             exchanged_adds: false,
             uint_buffer: None,
             legacy_plain: false,
+            free_waves: false,
+            legacy_blocks: false,
         }) };
 }
 
@@ -437,7 +469,19 @@ pub(super) fn enter_lowering(l: Lowering) -> EnteredLowering {
 /// The lowering details of the program being emitted on this thread; none outside
 /// [`enter_lowering`].
 pub(super) fn current_lowering() -> Lowering {
+    #[cfg(test)]
+    if TEST_LEGACY_BLOCKS.get() {
+        return Lowering { legacy_blocks: true, ..LOWERING.get() };
+    }
     LOWERING.get()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`legacy_blocks`] for every program translated on this thread.
+    pub(super) static TEST_LEGACY_BLOCKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `Module::precise_fmas` for every program translated on this thread.
+    pub(super) static TEST_PRECISE_FMA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Programs whose stripped forms (`ir::without_early_outs`, `ir::without_skips`, alone or under
@@ -547,13 +591,18 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let r = rules(&c);
     let may_retry_wave32 = super::lower::host_runs_wave64() && !super::host_uses_wave32();
     let digest = host_rules_digest(h, program.as_ref(), r, may_retry_wave32);
-    if !legacy_plain(h) {
-        return digest;
-    }
-    let mut plain = blake3::Hasher::new();
-    plain.update(b"LARP_LEGACY_PLAIN");
-    plain.update(&digest);
-    *plain.finalize().as_bytes()
+    // the switches by name
+    let asked = [
+        (legacy_plain(h), "LARP_LEGACY_PLAIN"),
+        (free_waves(h), "LARP_FREE_WAVES"),
+        (legacy_blocks(h), "LARP_LEGACY_BLOCKS"),
+    ];
+    asked.into_iter().filter(|a| a.0).fold(digest, |digest, (_, name)| {
+        let mut named = blake3::Hasher::new();
+        named.update(name.as_bytes());
+        named.update(&digest);
+        *named.finalize().as_bytes()
+    })
 }
 
 /// [`rules_digest`] on this host. `may_retry_wave32`: the host's widest waves are 64 lanes
@@ -690,6 +739,8 @@ fn rules_digest_with_scoped(
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer,
         // In the digest on its own ([`rules_for`]).
         legacy_plain: _,
+        free_waves: _,
+        legacy_blocks: _,
     } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {

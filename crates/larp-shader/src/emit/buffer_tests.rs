@@ -854,6 +854,98 @@ mod gpu {
         }
     }
 
+    /// The D3D9 multiply by blocks (`bitcode/legacy.rs`, `LARP_LEGACY_BLOCKS`): random programs
+    /// of `v_mul_legacy_f32` among sums, minima and compares of the registers give the same
+    /// bits on the card as with the rule at each multiply, on zeros, infinities, NaNs and
+    /// ordinary values. Where the two differ, the blocks' is the console's: Intel's compiler
+    /// rounds a `v_fmac_f32` twice where the same product is computed beside it, as the rule's is.
+    #[test]
+    #[ignore = "runs on the host card"]
+    fn legacy_multiplies_by_blocks_keep_every_bit_on_the_card() {
+        use super::super::by_hash::{TEST_LEGACY_BLOCKS, TEST_PRECISE_FMA};
+        let mut seed = 0x1234_5679u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let vop2 = |op: u32, dst: u32, a: u32, b: u32| op << 25 | dst << 17 | b << 9 | vgpr(a as u8) as u32;
+        let special = [0u32, 0x8000_0000, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000, 0x3F80_0000, 0xC000_0000, 0x7F7F_FFFF];
+        let (mut changed, mut unsigned, mut closer) = (0, 0, 0);
+        let console = |body: &[u32], case: [u32; 4]| -> u32 {
+            let mut v = [0.0, f32::from_bits(case[0]), f32::from_bits(case[1]), f32::from_bits(case[2])];
+            for w in body {
+                let (d, x, y) = ((w >> 17 & 3) as usize, v[(w & 3) as usize], v[(w >> 9 & 3) as usize]);
+                v[d] = match w >> 25 {
+                    0x03 => x + y,
+                    0x04 => x - y,
+                    0x08 => x * y,
+                    0x0F => x.min(y),
+                    0x10 => x.max(y),
+                    0x2B => x.mul_add(y, v[d]),
+                    _ if x == 0.0 || y == 0.0 => 0.0,
+                    _ => x * y,
+                };
+            }
+            v[0].to_bits()
+        };
+        for program in 0..24 {
+            let mut body = Vec::new();
+            for _ in 0..48 {
+                let (r, d, a, b) = (next(), next() & 3, next() >> 7 & 3, next() >> 9 & 3);
+                body.push(match r >> 5 & 15 {
+                    // v_add_f32, v_sub_f32, v_mul_f32, v_min_f32, v_max_f32, v_fmac_f32
+                    0 | 1 => vop2(0x03, d, a, b),
+                    2 => vop2(0x04, d, a, b),
+                    3 => vop2(0x08, d, a, b),
+                    4 => vop2(0x0F, d, a, b),
+                    5 => vop2(0x10, d, a, b),
+                    6 => vop2(0x2B, d, a, b),
+                    // v_mul_legacy_f32
+                    _ => vop2(0x07, d, a, b),
+                });
+            }
+            // (a NaN's bits are the host's: what is compared is a number or the fact of a NaN)
+            let mut cases: Vec<[u32; 4]> = Vec::new();
+            for _ in 0..2048 {
+                let mut value = || match next() >> 4 & 3 {
+                    0 => special[(next() >> 6 & 7) as usize],
+                    1 => next(),
+                    _ => 0x3F00_0000 + (next() & 0x01FF_FFFF) | next() << 31,
+                };
+                cases.push([value(), value(), value(), 0]);
+            }
+            TEST_PRECISE_FMA.set(true);
+            let plain = build_valu_cs(&body);
+            TEST_PRECISE_FMA.set(false);
+            TEST_LEGACY_BLOCKS.set(true);
+            let blocks = build_valu_cs(&body);
+            TEST_LEGACY_BLOCKS.set(false);
+            changed += u32::from(plain.dxil != blocks.dxil);
+            let number = |v: u32| if v & 0x7FFF_FFFF > 0x7F80_0000 { 0x7FC0_0000 } else { v };
+            let mut want = std::collections::HashMap::new();
+            run_cases(&plain, &cases, |label, case, got| {
+                want.insert((label.to_owned(), case), number(got));
+            });
+            let mut differ = Vec::new();
+            run_cases(&blocks, &cases, |label, case, got| {
+                let w = want[&(label.to_owned(), case)];
+                // (a negative product below the least float: -0 by the rule, +0 here)
+                let zeros = (w | number(got)) & 0x7FFF_FFFF == 0;
+                unsigned += u32::from(zeros && w != number(got));
+                if w != number(got) && !zeros && number(got) == number(console(&body, case)) {
+                    closer += 1;
+                } else if w != number(got) && !zeros && differ.len() < 8 {
+                    differ.push(format!("{label} {case:08x?}: by blocks {got:#010x}, by the rule {w:#010x}"));
+                }
+            });
+            assert!(differ.is_empty(), "program {program}: {body:08x?} {differ:#?}");
+        }
+        println!("{changed} of 24 programs changed, the same results but for the sign of {unsigned} zeros and {closer} the console's only by blocks");
+        assert!(changed > 12);
+    }
+
     mod host_float_tests {
         use super::*;
 

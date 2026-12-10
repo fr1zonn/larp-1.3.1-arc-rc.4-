@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+mod legacy;
 pub mod opt;
 mod pairs;
 
@@ -302,6 +303,10 @@ pub(crate) struct Module {
     /// The module has native 16-bit types (`half`): its data layout is DXC's for
     /// `-enable-16bit-types` (16-bit types 16-bit aligned).
     native16: bool,
+    /// Calls marked `!dx.precise` (HLSL's `precise`): the driver's compiler takes the others'
+    /// float arithmetic as free to change (Intel's folds `fma(a, b, +0.0)` to the product, whose
+    /// zero has another sign).
+    precise: Vec<u32>,
 }
 
 impl Module {
@@ -1407,6 +1412,9 @@ impl Module {
             }
         };
 
+        // The node `dx.precise` names, `!{i32 1}`, behind the module's own.
+        let precise_node = self.mds.len() as u64 + 1;
+        let precise: std::collections::HashSet<u32> = self.precise.iter().copied().collect();
         w.enter(METADATA_BLOCK, 3);
         for m in &self.mds {
             match m {
@@ -1418,6 +1426,14 @@ impl Module {
                     w.record(3, &r);
                 }
             }
+        }
+        if !precise.is_empty() {
+            let one = self.consts.iter().position(|(ty, c)| {
+                *c == Const::Int(1) && self.types[ty.0 as usize] == TypeDef::Int(32)
+            });
+            let one = one.expect("made with the first mark") as u32;
+            w.record(2, &[u64::from(self.consts[one as usize].0.0), const_id(one)]);
+            w.record(3, &[precise_node]);
         }
         for (name, nodes) in &self.named {
             w.record_bytes(4, &[], name.as_bytes());
@@ -1449,6 +1465,9 @@ impl Module {
         {
             w.record_bytes(6, &[id as u64], kind.as_bytes());
         }
+        if !precise.is_empty() {
+            w.record_bytes(6, &[PRECISE_KIND], b"dx.precise");
+        }
         w.exit();
 
         w.enter(VALUE_SYMTAB_BLOCK, 4);
@@ -1461,9 +1480,15 @@ impl Module {
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
+        // (the place of each marked call among all instructions, branches included)
+        let (mut place, mut marked) = (0u64, Vec::new());
         for b in layout.iter().map(|&b| &self.blocks[b]) {
             for &i in b.phis.iter().filter(|&&i| live[i as usize]).chain(&b.body) {
                 let inst = &self.insts[i as usize];
+                if precise.contains(&i) {
+                    marked.push(place);
+                }
+                place += 1;
                 let rel = |v: V| {
                     let a = abs(v);
                     assert!(a < inst_id, "forward reference outside a phi");
@@ -1512,6 +1537,7 @@ impl Module {
                     inst_id += 1;
                 }
             }
+            place += 1;
             match b.term.expect("unterminated block") {
                 Term::Ret => w.record(10, &[]),
                 Term::Br(t) => w.record(11, &[target(t)]),
@@ -1521,6 +1547,13 @@ impl Module {
                     w.record(11, &[target(t), target(f), u64::from(inst_id - a)]);
                 }
             }
+        }
+        if !marked.is_empty() {
+            w.enter(METADATA_ATTACHMENT_BLOCK, 3);
+            for at in marked {
+                w.record(11, &[at, PRECISE_KIND, precise_node]);
+            }
+            w.exit();
         }
         w.exit();
         w.exit();
@@ -1535,7 +1568,10 @@ const CONSTANTS_BLOCK: u64 = 11;
 const FUNCTION_BLOCK: u64 = 12;
 const VALUE_SYMTAB_BLOCK: u64 = 14;
 const METADATA_BLOCK: u64 = 15;
+const METADATA_ATTACHMENT_BLOCK: u64 = 16;
 const TYPE_BLOCK: u64 = 17;
+/// The number of the metadata kind `dx.precise`, behind LLVM 3.7's own.
+const PRECISE_KIND: u64 = 14;
 
 /// Calls `f` with every value `op` reads, in operand order.
 fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
