@@ -544,6 +544,7 @@
         "status.fg_mvfg_active": "MVFG generuje {0} na każdą klatkę ({1}x).",
         "status.fg_needs_upscaler": "Wymaga włączonego skalera warstwy (DLSS, FSR lub DittoSR).",
         "status.fg_next_present": "{0}: zostanie zastosowane przy następnym wyświetleniu klatki gry.",
+        "status.fg_xess_active": "XeSS generuje {0} na każdą klatkę ({1}x).",
         "status.fsr_answers": "FSR aktywny.",
         "status.fsr_version_answers": "FSR {0} aktywny.",
         "status.not_readied": "nieprzygotowane",

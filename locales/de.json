@@ -548,6 +548,7 @@
         "status.fg_mvfg_active": "MVFG erzeugt {0} pro Frame ({1}x).",
         "status.fg_needs_upscaler": "Benötigt den Layer-Upscaler (DLSS oder FSR).",
         "status.fg_next_present": "{0}: wird beim nächsten Present aktiv.",
+        "status.fg_xess_active": "XeSS erzeugt {0} pro Frame ({1}x).",
         "status.fsr_answers": "FSR aktiv.",
         "status.fsr_version_answers": "FSR {0} aktiv.",
         "status.not_readied": "nicht bereit",

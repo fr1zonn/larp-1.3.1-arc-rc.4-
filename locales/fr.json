@@ -548,6 +548,7 @@
         "status.fg_mvfg_active": "MVFG génère {0} image(s) par frame ({1}x).",
         "status.fg_needs_upscaler": "Nécessite l'upscaler de la couche (DLSS ou FSR).",
         "status.fg_next_present": "{0} : actif à la prochaine présentation.",
+        "status.fg_xess_active": "XeSS génère {0} image(s) par frame ({1}x).",
         "status.fsr_answers": "FSR actif.",
         "status.fsr_version_answers": "FSR {0} actif.",
         "status.not_readied": "non prêt",

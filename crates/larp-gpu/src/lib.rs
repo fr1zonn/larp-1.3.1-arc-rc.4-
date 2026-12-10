@@ -56,6 +56,7 @@ pub mod dlssfg;
 pub mod dof;
 pub mod mfg;
 pub mod slfg;
+mod xefg;
 pub mod ffx;
 pub mod fsr;
 pub mod xess;

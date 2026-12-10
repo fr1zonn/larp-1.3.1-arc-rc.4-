@@ -15563,6 +15563,7 @@ impl Meter {
                 tracing::info!("{line}");
             }
             crate::reflex::line();
+            crate::xefg::line(frames);
             crate::cardzones::report();
             crate::mesh_rest::line(frames);
             crate::shadow::memory_line();
@@ -17655,6 +17656,18 @@ impl Host {
             // for another, the helpers that read it find none.
             SHOWN_IN.store(0, Ordering::Release);
             *presenter = None;
+            crate::xefg::swap_chain_dropped();
+        }
+        // XeSS frame generation (`crate::xefg`) owns the swap chain once
+        // frames are asked of it: ours is let go, as for a window that was
+        // destroyed, and made again below through Intel's library.
+        if crate::xefg::wants_swap_chain() && presenter.is_some() {
+            settle_now(WHY_SYNC);
+            crate::dlssfg::before_resize();
+            crate::slfg::resizing();
+            SHOWN_IN.store(0, Ordering::Release);
+            *presenter = None;
+            tracing::info!(frame, "swap chain: made again through XeSS frame generation");
         }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
@@ -17830,9 +17843,18 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
+                // XeSS frame generation's tags and switch (`crate::xefg`),
+                // on its swap chain: it generates at this present.
+                let xess = crate::xefg::live();
+                if xess {
+                    crate::xefg::before_present(crate::reflex::presenting());
+                }
                 presented(p.swap_chain.Present(0, present_flags()));
                 if streamline {
                     crate::slfg::after_present();
+                }
+                if xess {
+                    crate::xefg::after_present();
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
@@ -17948,9 +17970,14 @@ impl Host {
                         .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                         .cast::<IDXGISwapChain3>()?
                 }
-                None => factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?,
+                // With XeSS frame generation asked for: its proxy, made by
+                // Intel's library for the same description on our queue.
+                None => match crate::xefg::make_swap_chain(&factory, &self.queues[crate::queues::GRAPHICS], hwnd, &desc) {
+                    Some(swap_chain) => swap_chain,
+                    None => factory
+                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                        .cast::<IDXGISwapChain3>()?,
+                },
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen

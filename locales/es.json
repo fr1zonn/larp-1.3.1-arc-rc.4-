@@ -546,6 +546,7 @@
         "status.fg_mvfg_active": "MVFG genera {0} por cada frame ({1}×).",
         "status.fg_needs_upscaler": "Activa DLSS, FSR o DittoSR como escalador para generar fotogramas.",
         "status.fg_next_present": "{0}: se aplica en la próxima presentación del juego.",
+        "status.fg_xess_active": "XeSS genera {0} por cada frame ({1}×).",
         "status.fsr_answers": "FSR responde.",
         "status.fsr_version_answers": "FSR {0} responde.",
         "status.not_readied": "no preparado",

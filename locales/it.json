@@ -545,6 +545,7 @@
         "status.fg_mvfg_active": "MVFG genera {0} per ogni frame ({1}x).",
         "status.fg_needs_upscaler": "Richiede l'upscaler del layer (DLSS, FSR o DittoSR) attivo.",
         "status.fg_next_present": "{0}: preso al prossimo present del gioco.",
+        "status.fg_xess_active": "XeSS genera {0} per ogni frame ({1}x).",
         "status.fsr_answers": "FSR risponde.",
         "status.fsr_version_answers": "FSR {0} risponde.",
         "status.not_readied": "non pronto",

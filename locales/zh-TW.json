@@ -547,6 +547,7 @@
         "status.fg_mvfg_active": "MVFG 正在為每幀生成 {0} 幀（{1}x）。",
         "status.fg_needs_upscaler": "需要開啟相容層超分（DLSS 或 FSR）。",
         "status.fg_next_present": "{0}：將在遊戲下一幀生效。",
+        "status.fg_xess_active": "XeSS 正在為每幀生成 {0} 幀（{1}x）。",
         "status.fsr_answers": "FSR 運作中。",
         "status.fsr_version_answers": "FSR {0} 運作中。",
         "status.not_readied": "尚未就緒",

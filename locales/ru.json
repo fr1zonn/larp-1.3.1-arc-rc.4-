@@ -542,6 +542,7 @@
     "status.fg_mvfg_active": "MVFG генерирует {0} кадр. на каждый кадр ({1}x).",
     "status.fg_needs_upscaler": "Требуется включённый апскейлер слоя (DLSS, FSR или DittoSR).",
     "status.fg_next_present": "{0}: применится на следующем кадре.",
+    "status.fg_xess_active": "XeSS генерирует {0} кадр. на каждый кадр ({1}x).",
     "status.fsr_answers": "FSR активен.",
     "status.fsr_version_answers": "FSR {0} активен.",
     "status.not_readied": "не готово",

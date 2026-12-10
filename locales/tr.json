@@ -545,6 +545,7 @@
         "status.fg_mvfg_active": "MVFG her kare için {0} kare üretiyor ({1}x).",
         "status.fg_needs_upscaler": "Katman ölçekleyicisi (DLSS veya FSR) açık olmalı.",
         "status.fg_next_present": "{0}: sonraki sunumda etkinleşecek.",
+        "status.fg_xess_active": "XeSS her kare için {0} kare üretiyor ({1}x).",
         "status.fsr_answers": "FSR etkin.",
         "status.fsr_version_answers": "FSR {0} etkin.",
         "status.not_readied": "hazır değil",

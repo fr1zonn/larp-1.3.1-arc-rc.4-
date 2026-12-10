@@ -118,6 +118,9 @@ struct Api {
     /// Through Streamline (`crate::slfg`, whose frame generation needs its
     /// Reflex): the NVAPI fields are not used.
     streamline: bool,
+    /// Through Intel's XeLL (`crate::xefg`, whose frame generation needs
+    /// it): its context, 0 for none. The NVAPI fields are not used.
+    xell: usize,
     /// The host device (it lives as long as the process), as NVAPI takes it.
     device: usize,
     set_sleep_mode: unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32,
@@ -171,6 +174,11 @@ pub fn status() -> String {
 /// which needs Reflex.
 fn wanted_now() -> u8 {
     let wanted = WANTED.load(Relaxed);
+    // Where Intel's XeLL stands in (`crate::xefg`): on exactly while XeSS
+    // generates frames, which needs it.
+    if crate::xefg::takes_latency() {
+        return if crate::dlssfg::xess_wanted() != 0 { wanted.max(Mode::On as u8) } else { Mode::Off as u8 };
+    }
     if wanted == Mode::Off as u8 && crate::slfg::live() && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
 }
 
@@ -217,6 +225,8 @@ fn give(wanted: u8) {
             // takes it.
             let status = if api.streamline {
                 crate::slfg::reflex_set(u32::from(on) + u32::from(boost))
+            } else if api.xell != 0 {
+                crate::xefg::xell_set_mode(api.xell, on, boost)
             } else {
                 unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) }
             };
@@ -242,18 +252,23 @@ fn give(wanted: u8) {
 fn load() -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let host = crate::host::host().ok_or("no host device")?;
+    unsafe extern "C" fn unused_mode(_: *mut c_void, _: *mut SleepMode) -> i32 {
+        -1
+    }
+    unsafe extern "C" fn unused_sleep(_: *mut c_void) -> i32 {
+        -1
+    }
+    unsafe extern "C" fn unused_marker(_: *mut c_void, _: *mut Marker) -> i32 {
+        -1
+    }
     if crate::slfg::reflex_ready() {
-        unsafe extern "C" fn unused_mode(_: *mut c_void, _: *mut SleepMode) -> i32 {
-            -1
-        }
-        unsafe extern "C" fn unused_sleep(_: *mut c_void) -> i32 {
-            -1
-        }
-        unsafe extern "C" fn unused_marker(_: *mut c_void, _: *mut Marker) -> i32 {
-            -1
-        }
         tracing::info!("Reflex: through Streamline (its frame generation needs Streamline's Reflex and PCL markers)");
-        return Ok(Api { streamline: true, device: 0, set_sleep_mode: unused_mode, sleep: unused_sleep, marker: unused_marker });
+        return Ok(Api { streamline: true, xell: 0, device: 0, set_sleep_mode: unused_mode, sleep: unused_sleep, marker: unused_marker });
+    }
+    if crate::xefg::takes_latency() {
+        let xell = crate::xefg::xell_for_reflex().ok_or("XeLL made no context on this device")?;
+        tracing::info!("low latency: through Intel's XeLL (XeSS frame generation needs its sleep and markers)");
+        return Ok(Api { streamline: false, xell, device: 0, set_sleep_mode: unused_mode, sleep: unused_sleep, marker: unused_marker });
     }
     let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
     // SAFETY: a terminated name.
@@ -293,7 +308,7 @@ fn load() -> Result<Api, String> {
     if status != 0 {
         return Err(format!("NvAPI_Initialize: status {status}"));
     }
-    Ok(Api { streamline: false, device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
+    Ok(Api { streamline: false, xell: 0, device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
 }
 
 /// The counter the frames' numbers come from (the first is 1).
@@ -353,6 +368,12 @@ fn mark(api: &Api, frame: u64, kind: Kind) {
         }
         return;
     }
+    if api.xell != 0 {
+        if crate::xefg::xell_marker(api.xell, frame, kind as u32) != 0 {
+            REFUSED.fetch_add(1, Relaxed);
+        }
+        return;
+    }
     let mut marker = Marker { version: version::<Marker>(), frame, kind: kind as u32, reserved0: 0, reserved: [0; 56] };
     // SAFETY: the host device and a structure of the version it names.
     if unsafe { (api.marker)(api.device as *mut c_void, &mut marker) } != 0 {
@@ -392,6 +413,8 @@ pub fn tick_begin() {
         let before = Instant::now();
         let refused = if api.streamline {
             crate::slfg::reflex_sleep(frame) != 0
+        } else if api.xell != 0 {
+            crate::xefg::xell_sleep(api.xell, frame) != 0
         } else {
             // SAFETY: the host device.
             unsafe { (api.sleep)(api.device as *mut c_void) != 0 }
