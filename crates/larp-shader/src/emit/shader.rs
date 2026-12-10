@@ -880,6 +880,10 @@ impl Shader {
                 }
             }
         }
+        // (tests run it on every host: it changes no value)
+        if cfg!(test) || super::lower::host_is_intel() && !super::on_wine() {
+            self.m.byte_masks_first();
+        }
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {

@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 mod legacy;
+mod packs;
 pub mod opt;
 mod pairs;
 

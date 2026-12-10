@@ -683,6 +683,29 @@ mod tests {
             assert!(ran > 0, "no SM 6.6 device");
         }
 
+        /// Every selector whose four bytes come of one source and each move (and those like
+        /// them that stay): Intel's compiler left the lowest byte where it was
+        /// (`bitcode/packs.rs`).
+        #[test]
+        fn packed_bytes_each_moved_are_right_on_the_card() {
+            let a = 0x81_42_F3_04u32;
+            let byte = |s: u32| a >> (8 * (s - 4)) & 0xFF;
+            for code in 0..256u32 {
+                let d = [0, 2, 4, 6].map(|at| 4 + (code >> at & 3));
+                // the lowest byte moved, as in the fault; one in four of the others
+                if d[0] == 4 && code % 16 != 0 {
+                    continue;
+                }
+                let sel = d[0] | d[1] << 8 | d[2] << 16 | d[3] << 24;
+                let want = byte(d[0]) | byte(d[1]) << 8 | byte(d[2]) << 16 | byte(d[3]) << 24;
+                let mut words = vop3(0x344, 0, vgpr(1), vgpr(2), 0xFF).to_vec();
+                words.push(sel);
+                run_cases(&build_cs(&words), &[[a, 0x1199_22FF, 0, 0]], 1, |backend, _, got| {
+                    assert_eq!(got[0], want, "{backend} {sel:#010x}");
+                });
+            }
+        }
+
         #[test]
         fn perm_b32_constant_and_dynamic_selectors_match_rdna2() {
             fn perm_model(a: u32, b: u32, sel: u32) -> u32 {
