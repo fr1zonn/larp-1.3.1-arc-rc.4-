@@ -329,7 +329,7 @@
         "setting.fov_third_vehicle.label": "FOV: terceira pessoa, veículo",
         "setting.frame_generation.about": "Quadros gerados entre os quadros do jogo: um, dois ou três para cada quadro (2x a 4x; o FSR cria um). Requer upscaling DLSS ou FSR.",
         "setting.frame_generation.label": "Geração de quadros",
-        "setting.frame_generator.about": "O que gera os quadros entre os quadros do jogo: geração de quadros NVIDIA DLSS, AMD FSR ou Intel XeSS (até 4x em placas Intel, onde é o padrão). Todas funcionam com qualquer upscaler.",
+        "setting.frame_generator.about": "O que gera os quadros entre os quadros do jogo: geração de quadros NVIDIA DLSS, AMD FSR ou Intel XeSS (experimental, até 4x em placas Intel). Todas funcionam com qualquer upscaler.",
         "setting.frame_generator.label": "Gerador de quadros",
         "setting.frame_rate.about": "Quadros por segundo que o jogo pretende atingir: o intervalo de quadros solicitado e o menor incremento do relógio do jogo.",
         "setting.frame_rate.label": "Limite de taxa de quadros",

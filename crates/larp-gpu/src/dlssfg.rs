@@ -255,9 +255,10 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
     })
 }
 
-/// The generator [`ask_generator`] named; unless it named one, XeSS on an
-/// Intel card where Intel's libraries are there, else DLSS where it can
-/// generate, else FSR where it can.
+/// The generator [`ask_generator`] named; unless it named one, DLSS where it
+/// can generate, else FSR where it can. XeSS is named, never the default: on
+/// an Arc B580 its library took 20 s to make its swap chain where the title
+/// enters its world, and the title ended itself.
 fn chosen() -> Generator {
     match ASKED_GENERATOR.load(Relaxed) {
         1 => Generator::Dlss,
@@ -265,7 +266,6 @@ fn chosen() -> Generator {
         3 => Generator::Mvfg,
         4 => Generator::Ditto,
         5 => Generator::Xess,
-        _ if crate::host::is_intel() && can(Generator::Xess) => Generator::Xess,
         _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
         _ => Generator::Dlss,
     }
@@ -314,8 +314,7 @@ pub fn ask(count: u32) -> u32 {
 }
 
 /// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 XeSS; `None`:
-/// the default, XeSS on an Intel card, else DLSS where it can generate,
-/// else FSR), from any thread at any time; taken at the title's next
+/// the default, DLSS where it can generate, else FSR), from any thread at any time; taken at the title's next
 /// present.
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(

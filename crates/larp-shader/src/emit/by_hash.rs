@@ -363,6 +363,21 @@ pub(super) struct Lowering {
     pub exchanged_adds: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
+    /// [`legacy_plain`].
+    pub legacy_plain: bool,
+}
+
+/// `LARP_LEGACY_PLAIN=<hash16>,...`: a measuring switch, never a default. The `v_mul_legacy_f32`
+/// of the programs named are plain products, WITHOUT `0 * anything = 0`: wrong where a zero
+/// meets an infinity or a NaN. It bounds what any exact cheaper form could gain.
+fn legacy_plain(h: u64) -> bool {
+    static NAMED: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    NAMED
+        .get_or_init(|| {
+            let asked = std::env::var("LARP_LEGACY_PLAIN").unwrap_or_default();
+            asked.split(',').filter_map(|s| u64::from_str_radix(s.trim(), 16).ok()).collect()
+        })
+        .contains(&h)
 }
 
 /// The lowering details of the program in `c`.
@@ -383,6 +398,7 @@ fn lowering_of(h: u64) -> Lowering {
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
+        legacy_plain: legacy_plain(h),
     }
 }
 
@@ -399,6 +415,7 @@ thread_local! {
             ordered_views: false,
             exchanged_adds: false,
             uint_buffer: None,
+            legacy_plain: false,
         }) };
 }
 
@@ -529,7 +546,14 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let program = super::translated_program(&c).ok();
     let r = rules(&c);
     let may_retry_wave32 = super::lower::host_runs_wave64() && !super::host_uses_wave32();
-    host_rules_digest(h, program.as_ref(), r, may_retry_wave32)
+    let digest = host_rules_digest(h, program.as_ref(), r, may_retry_wave32);
+    if !legacy_plain(h) {
+        return digest;
+    }
+    let mut plain = blake3::Hasher::new();
+    plain.update(b"LARP_LEGACY_PLAIN");
+    plain.update(&digest);
+    *plain.finalize().as_bytes()
 }
 
 /// [`rules_digest`] on this host. `may_retry_wave32`: the host's widest waves are 64 lanes
@@ -664,7 +688,9 @@ fn rules_digest_with_scoped(
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer,
-        } = l;
+        // In the digest on its own ([`rules_for`]).
+        legacy_plain: _,
+    } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
             f.bool(on);

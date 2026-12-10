@@ -2,8 +2,7 @@
 //! (XeLL), through Intel's own libraries (`libxess_fg.dll`, `libxell.dll`,
 //! XeSS SDK 3.0.2): the fifth generator of [`crate::dlssfg`]
 //! ([`crate::dlssfg::Generator::Xess`]), named with `LARP_FRAME_GENERATOR=xess`
-//! or the layer's menu, and the default on an Intel card where the
-//! libraries are there.
+//! or the layer's menu; never the default.
 //!
 //! XeSS-FG does not generate into pictures of ours as FSR's does: it owns
 //! the swap chain (Intel's proxy, `xefgSwapChainD3D12InitFromSwapChainDesc`),
